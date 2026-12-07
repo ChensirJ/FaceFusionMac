@@ -1,0 +1,42 @@
+# macOS & IDE
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+*.xcuserstate
+DerivedData/
+
+# Swift Package Manager & Build Artifacts
+.build/
+.swiftpm/
+Package.resolved
+FaceFusionMac.app/
+
+# Python environments & caches
+.venv/
+.converter_venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Large CoreML / ONNX model weights (users generate locally via scripts/)
+Models/
+*.mlpackage/
+*.mlmodelc/
+*.onnx
+*.onnx_data
+*.bak/
+
+# Temporary media & test outputs
+*.mp4
+*.mov
+*.m4a
+*.wav
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.heic
+!docs/*.png
+!docs/*.jpg
