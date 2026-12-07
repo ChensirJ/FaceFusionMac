@@ -8,9 +8,15 @@ import Metal
 import UniformTypeIdentifiers
 
 enum VideoExportCodec: String, CaseIterable, Identifiable {
-    case h264 = "H.264 (极速兼容)"
-    case hevc = "HEVC / H.265 (小体积高画质)"
+    case h264 = "H.264 (Fast & Compatible)"
+    case hevc = "HEVC / H.265 (High Efficiency)"
     var id: String { rawValue }
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .h264: return lang.t("H.264 (Fast & Compatible)", "H.264 (极速兼容)")
+        case .hevc: return lang.t("HEVC / H.265 (High Efficiency)", "HEVC / H.265 (小体积高画质)")
+        }
+    }
     var avCodec: AVVideoCodecType {
         switch self {
         case .h264: return .h264

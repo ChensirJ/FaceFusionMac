@@ -1,10 +1,18 @@
 import CoreGraphics
 import Foundation
 
+enum AppLanguage: String, CaseIterable, Identifiable {
+    case en = "en"
+    case zh = "zh"
+    var id: String { rawValue }
+    var switchButtonLabel: String { self == .en ? "中文" : "EN" }
+    func t(_ en: String, _ zh: String) -> String { self == .en ? en : zh }
+}
+
 enum WorkspaceMode: String, CaseIterable, Identifiable {
-    case webcam = "实时摄像头"
-    case photo = "图片工坊"
-    case video = "视频工坊"
+    case webcam = "Live Webcam"
+    case photo = "Photo Studio"
+    case video = "Video Studio"
     var id: String { rawValue }
     var icon: String {
         switch self {
@@ -13,14 +21,29 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
         case .video: return "film.fill"
         }
     }
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .webcam: return lang.t("Live Webcam", "实时摄像头")
+        case .photo: return lang.t("Photo Studio", "图片工坊")
+        case .video: return lang.t("Video Studio", "视频工坊")
+        }
+    }
 }
 
 enum FaceSelectorMode: String, CaseIterable, Identifiable {
-    case largest = "最大人脸"
-    case all = "全部人脸"
-    case leftmost = "最左人脸"
-    case rightmost = "最右人脸"
+    case largest = "Largest Face"
+    case all = "All Faces"
+    case leftmost = "Leftmost"
+    case rightmost = "Rightmost"
     var id: String { rawValue }
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .largest: return lang.t("Largest Face", "最大人脸")
+        case .all: return lang.t("All Faces", "全部人脸")
+        case .leftmost: return lang.t("Leftmost", "最左人脸")
+        case .rightmost: return lang.t("Rightmost", "最右人脸")
+        }
+    }
 }
 
 enum SwapModelFamily: Hashable {
@@ -40,9 +63,23 @@ enum SwapModelType: String, CaseIterable, Identifiable {
     case ghost1 = "Ghost 1 256 (电影质感)"
     case ghost2 = "Ghost 2 256 (高相似度)"
     case ghost3 = "Ghost 3 256 (锐利还原)"
-    case inSwapper128 = "InSwapper 128 (经典换脸)"
+    case inSwapper128 = "InSwapper 128 (Classic)"
 
     var id: String { rawValue }
+
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .hyperSwap1A: return lang.t("HyperSwap 1A 256 (Flagship)", "HyperSwap 1A 256 (旗舰画质)")
+        case .hyperSwap1B: return lang.t("HyperSwap 1B 256 (Balanced)", "HyperSwap 1B 256 (均衡旗舰)")
+        case .hyperSwap1C: return lang.t("HyperSwap 1C 256 (Soft Detail)", "HyperSwap 1C 256 (柔和细节)")
+        case .hifiFace256: return lang.t("HiFiFace 256 (Fast Fidelity)", "HiFiFace 256 (高保真极速)")
+        case .simSwap256: return lang.t("SimSwap 256 (Ultra Smooth)", "SimSwap 256 (极致流畅)")
+        case .ghost1: return lang.t("Ghost 1 256 (Cinematic)", "Ghost 1 256 (电影质感)")
+        case .ghost2: return lang.t("Ghost 2 256 (High Likeness)", "Ghost 2 256 (高相似度)")
+        case .ghost3: return lang.t("Ghost 3 256 (Sharp Restore)", "Ghost 3 256 (锐利还原)")
+        case .inSwapper128: return lang.t("InSwapper 128 (Classic)", "InSwapper 128 (经典换脸)")
+        }
+    }
 
     var shortName: String {
         switch self {
@@ -127,9 +164,15 @@ enum SwapModelType: String, CaseIterable, Identifiable {
 }
 
 enum FaceEnhancerModel: String, CaseIterable, Identifiable {
-    case none = "关闭"
-    case gfpgan14 = "GFPGAN 1.4 (512 高清修复)"
+    case none = "Off"
+    case gfpgan14 = "GFPGAN 1.4 (512 HD Restore)"
     var id: String { rawValue }
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .none: return lang.t("Off", "关闭")
+        case .gfpgan14: return lang.t("GFPGAN 1.4 (512 HD Restore)", "GFPGAN 1.4 (512 高清修复)")
+        }
+    }
 
     var packageName: String? {
         switch self {
@@ -140,10 +183,17 @@ enum FaceEnhancerModel: String, CaseIterable, Identifiable {
 }
 
 enum BackgroundRemoverModel: String, CaseIterable, Identifiable {
-    case none = "关闭"
-    case modnet = "MODNet 512 (实时人像)"
-    case rmbg14 = "RMBG 1.4 (高精度抠图)"
+    case none = "Off"
+    case modnet = "MODNet 512 (Real-time Portrait)"
+    case rmbg14 = "RMBG 1.4 (High Precision)"
     var id: String { rawValue }
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .none: return lang.t("Off", "关闭")
+        case .modnet: return lang.t("MODNet 512 (Real-time Portrait)", "MODNet 512 (实时人像)")
+        case .rmbg14: return lang.t("RMBG 1.4 (High Precision)", "RMBG 1.4 (高精度抠图)")
+        }
+    }
 
     var packageName: String? {
         switch self {
@@ -163,17 +213,26 @@ enum BackgroundRemoverModel: String, CaseIterable, Identifiable {
 }
 
 enum BackgroundFillStyle: String, CaseIterable, Identifiable {
-    case blur = "背景虚化"
-    case greenScreen = "绿幕抠像"
-    case solidDark = "纯黑背景"
-    case solidWhite = "纯白背景"
-    case transparent = "透明背景 (PNG)"
+    case blur = "Blur Background"
+    case greenScreen = "Green Screen"
+    case solidDark = "Solid Black"
+    case solidWhite = "Solid White"
+    case transparent = "Transparent (PNG)"
     var id: String { rawValue }
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .blur: return lang.t("Blur Background", "背景虚化")
+        case .greenScreen: return lang.t("Green Screen", "绿幕抠像")
+        case .solidDark: return lang.t("Solid Black", "纯黑背景")
+        case .solidWhite: return lang.t("Solid White", "纯白背景")
+        case .transparent: return lang.t("Transparent (PNG)", "透明背景 (PNG)")
+        }
+    }
 }
 
 enum FrameColorizerModel: String, CaseIterable, Identifiable {
-    case none = "关闭"
-    case deOldify = "DeOldify (老照片上色)"
+    case none = "Off"
+    case deOldify = "DeOldify"
     var id: String { rawValue }
 
     var packageName: String? {
@@ -185,9 +244,15 @@ enum FrameColorizerModel: String, CaseIterable, Identifiable {
 }
 
 enum FrameEnhancerModel: String, CaseIterable, Identifiable {
-    case none = "关闭"
-    case realESRGANx2 = "RealESRGAN 2× (全画面超分)"
+    case none = "Off"
+    case realESRGANx2 = "RealESRGAN 2× (Super-Res)"
     var id: String { rawValue }
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .none: return lang.t("Off", "关闭")
+        case .realESRGANx2: return lang.t("RealESRGAN 2× (Super-Res)", "RealESRGAN 2× (全画面超分)")
+        }
+    }
 
     var packageName: String? {
         switch self {

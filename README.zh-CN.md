@@ -6,7 +6,19 @@
 
 > **专为 Apple Silicon 打造的纯原生 macOS 实时换脸与 AI 影像工作台**，基于 **SwiftUI + CoreML (ANE FP16) + Metal (`MTKView`) + Accelerate (`vDSP`)** 构建。
 >
-> 零 WebUI、零云端上传、100% 本地离线运行，充分发挥 M1 / M2 / M3 / M4 / M5 芯片的神经网络引擎与统一内存性能。
+> 零 WebUI、零云端上传、100% 本地离线运行，充分发挥 M1 / M2 / M3 / M4 / M5 芯片的神经网络引擎与统一内存性能，并支持界面右上角一键切换 **English / 简体中文**。
+
+---
+
+## 🖼️ 界面预览
+
+### 实时摄像头（Live Webcam Studio）
+![实时摄像头](docs/ui_zh_webcam.png)
+
+### 图片工坊 & 视频工坊
+| 图片工坊（Photo Studio） | 视频工坊（Video Studio） |
+| :---: | :---: |
+| ![图片工坊](docs/ui_zh_photo.png) | ![视频工坊](docs/ui_zh_video.png) |
 
 ---
 

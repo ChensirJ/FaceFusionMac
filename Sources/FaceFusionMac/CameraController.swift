@@ -13,10 +13,32 @@ struct SourceFaceItem: Identifiable {
 
 final class CameraController: NSObject, ObservableObject {
     // MARK: - Workspace & Global State
+    @Published var language: AppLanguage = {
+        if let envLang = ProcessInfo.processInfo.environment["FACEFUSION_LANG"],
+           let parsed = AppLanguage(rawValue: envLang) {
+            return parsed
+        }
+        if let saved = UserDefaults.standard.string(forKey: "app_language"),
+           let parsed = AppLanguage(rawValue: saved) {
+            return parsed
+        }
+        return .en
+    }()
     @Published var workspaceMode: WorkspaceMode = .webcam
     @Published var modelsReady: Bool = false
     @Published var isLoadingModel: Bool = false
-    @Published var statusText: String = "正在初始化 Apple Silicon CoreML 原生引擎..."
+    @Published var statusText: String = "Initializing Apple Silicon CoreML engine..."
+
+    func toggleLanguage() {
+        language = (language == .en) ? .zh : .en
+        UserDefaults.standard.set(language.rawValue, forKey: "app_language")
+        if modelsReady && !isRunning && !isProcessingPhoto && !isProcessingVideo {
+            statusText = language.t(
+                "CoreML Engine Ready (9 Swappers + Enhancer + Matting + 2× Upscaler + NSFW Guard)",
+                "CoreML 原生引擎就绪（9 款换脸 + 高清修复 + 抠图 + 2×超分 + NSFW 防护）"
+            )
+        }
+    }
 
     // MARK: - Multi-Source Reference Faces
     @Published var sourceFaces: [SourceFaceItem] = []
@@ -56,9 +78,15 @@ final class CameraController: NSObject, ObservableObject {
     @Published var isVideoDropTargeted: Bool = false
 
     enum ResolutionPreset: String, CaseIterable, Identifiable {
-        case sd480p = "640×480 (极速)"
-        case hd720p = "1280×720 (高清)"
+        case sd480p = "640×480 (Fast)"
+        case hd720p = "1280×720 (HD)"
         var id: String { rawValue }
+        func title(_ lang: AppLanguage) -> String {
+            switch self {
+            case .sd480p: return lang.t("640×480 (Fast)", "640×480 (极速)")
+            case .hd720p: return lang.t("1280×720 (HD)", "1280×720 (高清)")
+            }
+        }
         var avPreset: AVCaptureSession.Preset {
             switch self {
             case .sd480p: return .vga640x480
@@ -138,7 +166,10 @@ final class CameraController: NSObject, ObservableObject {
                 try self.engine.loadInitialModels(defaultModel: self.configFlag.swapModel)
                 DispatchQueue.main.async {
                     self.modelsReady = true
-                    self.statusText = "CoreML 原生引擎就绪（9 款换脸 + 高清修复 + 抠图 + 2×超分）"
+                    self.statusText = self.language.t(
+                        "CoreML Engine Ready (9 Swappers + Enhancer + Matting + 2× Upscaler + NSFW Guard)",
+                        "CoreML 原生引擎就绪（9 款换脸 + 高清修复 + 抠图 + 2×超分 + NSFW 防护）"
+                    )
                 }
             } catch {
                 DispatchQueue.main.async {

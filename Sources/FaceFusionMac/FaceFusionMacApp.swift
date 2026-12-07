@@ -16,7 +16,7 @@ struct FaceFusionMacApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("FaceFusion Mac Studio · 原生 CoreML 工作台") {
+        WindowGroup("FaceFusionMac Studio") {
             ContentView()
                 .frame(minWidth: 980, idealWidth: 1180, minHeight: 680, idealHeight: 780)
         }

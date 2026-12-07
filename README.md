@@ -6,7 +6,19 @@
 
 > **Native Apple Silicon macOS Face Swap & AI Media Studio** built with **SwiftUI + CoreML (ANE FP16) + Metal (`MTKView`) + Accelerate (`vDSP`)**.
 >
-> Zero WebUI, zero cloud uploads, 100% local on-device inference — engineered from the ground up for M1 / M2 / M3 / M4 / M5 Macs.
+> Zero WebUI, zero cloud uploads, 100% local on-device inference — engineered from the ground up for M1 / M2 / M3 / M4 / M5 Macs, with built-in **English / 简体中文** one-click UI switching.
+
+---
+
+## 🖼️ Screenshots
+
+### Live Webcam Studio
+![Live Webcam Studio](docs/ui_en_webcam.png)
+
+### Photo Studio & Video Studio
+| Photo Studio | Video Studio |
+| :---: | :---: |
+| ![Photo Studio](docs/ui_en_photo.png) | ![Video Studio](docs/ui_en_video.png) |
 
 ---
 
