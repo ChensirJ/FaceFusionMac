@@ -10,6 +10,18 @@
 
 ---
 
+## v1.0.9 Beta for Apple Silicon
+
+FaceFusionMac is derived from the open-source [FaceFusion](https://github.com/facefusion/facefusion) project.
+
+[Download v1.0.9 Beta](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.9-beta) · [Stable releases](https://github.com/ChensirJ/FaceFusionMac/releases/latest)
+
+Open the DMG and drag **FaceFusionMac Beta** to **Applications**. The beta requires macOS 14 or later on Apple Silicon. It ships with selected Core ML models and has separate **Swap Face** and **Swap Head** controls in Photo Studio. It does not have a Live Webcam tab. The screenshots and feature list below describe the stable release.
+
+**Head swap is experimental.** This release reduces residual edges around the ear and jaw. It does not include the newer hair-matting or background-repair experiments. The head-generation runtime is not bundled: on another Mac, configure a compatible local runtime and set `FACEFUSION_HEAD_RUNTIME` in the app process environment. Installing the DMG alone is not enough to enable head swap.
+
+---
+
 ## 🖼️ Screenshots
 
 ### Live Webcam Studio

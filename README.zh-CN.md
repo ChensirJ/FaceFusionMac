@@ -10,6 +10,18 @@
 
 ---
 
+## v1.0.9 Beta（Apple Silicon）
+
+FaceFusionMac 基于开源项目 [FaceFusion](https://github.com/facefusion/facefusion) 二次开发。
+
+[下载 v1.0.9 Beta](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.9-beta) · [下载稳定版](https://github.com/ChensirJ/FaceFusionMac/releases/latest)
+
+打开 DMG，将 **FaceFusionMac Beta** 拖入「应用程序」。测试版要求 Apple Silicon Mac 和 macOS 14 或更新版本，随包提供部分 Core ML 模型。图片工坊有独立的「换脸」和「换头」按钮，没有实时摄像头入口。下方截图和功能列表对应稳定版。
+
+**换头仍是实验功能。** 本版减少了耳侧和下颌的残边，未收入后续发丝抠图和背景修补实验。DMG 不包含换头生成环境。在其他 Mac 上使用「换头」前，需要准备兼容的本地环境，并在启动应用进程时设置 `FACEFUSION_HEAD_RUNTIME`。仅安装 DMG 不会启用换头。
+
+---
+
 ## 🖼️ 界面预览
 
 ### 实时摄像头（Live Webcam Studio）
