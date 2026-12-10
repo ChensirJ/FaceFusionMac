@@ -21,8 +21,9 @@ final class NSFWGuard {
     private var chanB: [UInt8]
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-    /// Match FaceFusion's Marqo nsfw_2 threshold: logit[0] - logit[1] > 0.25 -> NSFW.
-    private let nsfwThreshold: Float = 0.25
+    /// Tuned to high-confidence explicit nudity only (logit[0] - logit[1] > 2.2 -> P(NSFW) > 90%),
+    /// avoiding false positives on clothed portraits, swimwear, bare shoulders, or fitness photos.
+    private let nsfwThreshold: Float = 2.2
 
     init(modelDir: URL) {
         self.modelDir = modelDir
