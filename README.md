@@ -57,6 +57,10 @@
 
 ## 🛠️ Quick Start
 
+For a prebuilt Apple Silicon app, download the full DMG from [GitHub Releases](https://github.com/ChensirJ/FaceFusionMac/releases/latest). Open it and drag **FaceFusionMac** to **Applications**. The models are installed with the app. The app is ad-hoc signed and has not been notarized by Apple.
+
+To build from source, follow the steps below.
+
 ### 1. Clone the repository
 
 ```bash
@@ -129,5 +133,5 @@ FaceFusionMac/
 ## ⚠️ Ethical Use & License
 
 - Source code is licensed under the [MIT License](LICENSE).
-- Third-party pre-trained weights (InsightFace, GFPGAN, RealESRGAN, Wav2Lip, Marqo NSFW, etc.) remain subject to their respective licenses and are **not** distributed in this repository.
+- Third-party pre-trained weights (InsightFace, GFPGAN, RealESRGAN, Wav2Lip, Marqo NSFW, etc.) remain subject to their respective licenses. Model weights are excluded from the Git source tree and bundled in the full DMG.
 - **Do not use this software for any illegal, non-consensual, deceptive, or harmful purpose.** Users are solely responsible for complying with applicable laws and obtaining consent before processing any person's likeness.

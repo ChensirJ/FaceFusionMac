@@ -57,6 +57,10 @@
 
 ## 🛠️ 快速开始
 
+使用 Apple Silicon Mac 时，可以从 [GitHub Releases](https://github.com/ChensirJ/FaceFusionMac/releases/latest) 下载完整 DMG。打开后，将 **FaceFusionMac** 拖入「应用程序」，模型会随应用一起安装。应用采用临时签名，尚未经过 Apple 公证。
+
+如需从源码构建，请按以下步骤操作。
+
 ### 1. 克隆仓库
 
 ```bash
@@ -131,5 +135,5 @@ FaceFusionMac/
 ## ⚠️ 合规声明与开源协议
 
 - 本项目源码采用 [MIT License](LICENSE) 开源。
-- 所转换的第三方预训练模型权重（InsightFace、GFPGAN、RealESRGAN、Wav2Lip、Marqo NSFW 等）归原作者所有并受其各自协议约束，本仓库不直接分发任何第三方权重文件。
+- 第三方预训练模型权重（InsightFace、GFPGAN、RealESRGAN、Wav2Lip、Marqo NSFW 等）适用各自的许可。权重随完整 DMG 提供，Git 源码树不包含权重文件。
 - **请勿将本项目用于任何违法、侵权、造谣、诈骗或未经授权的他人肖像处理用途**。使用本软件即表示你同意自行承担全部法律与合规责任。

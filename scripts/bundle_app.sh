@@ -15,6 +15,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/.build/release/FaceFusionMac" "$APP/Contents/MacOS/FaceFusionMac"
 cp "$ROOT/scripts/native_onnx_bridge.py" "$APP/Contents/Resources/native_onnx_bridge.py"
 cp "$ROOT/docs/FaceFusionMac.icns" "$APP/Contents/Resources/FaceFusionMac.icns"
+if [[ ${1:-} == "--with-models" ]]; then
+    ditto "${FACEFUSION_MODELS_DIR:-$ROOT/Models}" "$APP/Contents/Resources/Models"
+fi
 
 cat > "$APP/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -28,9 +31,9 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.local.facefusionmac</string>
     <key>CFBundleVersion</key>
-    <string>1.0.1</string>
+    <string>1.0.2</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.1</string>
+    <string>1.0.2</string>
     <key>CFBundleIconFile</key>
     <string>FaceFusionMac.icns</string>
     <key>CFBundleExecutable</key>

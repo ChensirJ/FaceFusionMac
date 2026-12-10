@@ -205,15 +205,15 @@ final class CoreMLSwapEngine {
            FileManager.default.fileExists(atPath: envDir) {
             return URL(fileURLWithPath: envDir)
         }
-        // 1. Sibling `Models` folder next to FaceFusionMac.app (instant launch + persistent .mlmodelc cache!)
-        let siblingURL = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Models")
-        if FileManager.default.fileExists(atPath: siblingURL.path) {
-            return siblingURL
-        }
-        // 2. Inside .app bundle Resources/Models
+        // 1. Models included in the signed application bundle.
         if let resURL = Bundle.main.resourceURL?.appendingPathComponent("Models"),
            FileManager.default.fileExists(atPath: resURL.path) {
             return resURL
+        }
+        // 2. External models beside a standalone build.
+        let siblingURL = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Models")
+        if FileManager.default.fileExists(atPath: siblingURL.path) {
+            return siblingURL
         }
         // 3. Relative to current working directory
         let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Models")
@@ -230,8 +230,16 @@ final class CoreMLSwapEngine {
         }
         let packageURL = dir.appendingPathComponent("\(name).mlpackage")
         let tempCompiled = try MLModel.compileModel(at: packageURL)
-        try? FileManager.default.copyItem(at: tempCompiled, to: compiledURL)
+        if shouldCacheCompiledModels(in: dir) {
+            try? FileManager.default.copyItem(at: tempCompiled, to: compiledURL)
+        }
         return try MLModel(contentsOf: tempCompiled, configuration: config)
+    }
+
+    static func shouldCacheCompiledModels(in directory: URL) -> Bool {
+        let bundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        let modelPath = directory.resolvingSymlinksInPath().path
+        return !modelPath.hasPrefix(bundlePath + "/")
     }
 
     // MARK: - Multi-Source Reference Face Extraction (Averaged Identity)

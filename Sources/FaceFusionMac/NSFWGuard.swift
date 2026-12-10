@@ -54,7 +54,9 @@ final class NSFWGuard {
               let tempCompiled = try? MLModel.compileModel(at: packageURL)
         else { return nil }
 
-        try? FileManager.default.copyItem(at: tempCompiled, to: compiledURL)
+        if CoreMLSwapEngine.shouldCacheCompiledModels(in: modelDir) {
+            try? FileManager.default.copyItem(at: tempCompiled, to: compiledURL)
+        }
         if let loaded = try? MLModel(contentsOf: tempCompiled, configuration: config) {
             self.model = loaded
             return loaded
