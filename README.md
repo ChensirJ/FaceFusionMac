@@ -110,10 +110,6 @@ FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
 
 ## 🖼️ 界面预览
 
-### 实时摄像头（稳定版 · Live Webcam Studio）
-![实时摄像头](docs/ui_zh_webcam.png)
-
-### 图片工坊 & 视频工坊
 | 图片工坊（Photo Studio） | 视频工坊（Video Studio） |
 | :---: | :---: |
 | ![图片工坊](docs/ui_zh_photo.png) | ![视频工坊](docs/ui_zh_video.png) |
@@ -132,9 +128,6 @@ FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
 - **🎬 视频工坊（Video Studio）**
   - 3 帧有界异步流水线（CoreML ANE 推理与 VideoToolbox H.264/HEVC 硬件编码并行）
   - 自动矫正手机竖屏旋转视频；内置原生 CoreML **Wav2Lip 96** 口型同步（支持外部音轨混流与 AAC 自动转码）
-
-- **🎥 实时摄像头（稳定版）**
-  - 原生 `AVCaptureSession` + `MTKView` Metal 零拷贝渲染，320px Vision 关键点检测 + EMA 防抖平滑
 
 - **🛡️ 内置本地离线 NSFW 安全防护**
   - 内置 Marqo `nsfw_2`（Apache-2.0）转制的原生 CoreML FP16 模型（`NSFWGuard.mlpackage`，实测 **~2.9 ms / 帧**）

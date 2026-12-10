@@ -113,10 +113,6 @@ FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
 
 ## 🖼️ Screenshots
 
-### Live Webcam Studio (Stable Release)
-![Live Webcam Studio](docs/ui_en_webcam.png)
-
-### Photo Studio & Video Studio
 | Photo Studio | Video Studio |
 | :---: | :---: |
 | ![Photo Studio](docs/ui_en_photo.png) | ![Video Studio](docs/ui_en_video.png) |
@@ -135,9 +131,6 @@ FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
 - **🎬 Video Studio**
   - Bounded 3-frame async Producer–Consumer pipeline overlapping CoreML ANE inference with VideoToolbox H.264/HEVC hardware encoding
   - Proper handling of rotated vertical mobile videos & native CoreML **Wav2Lip 96** lip-sync with external audio muxing + AAC fallback
-
-- **🎥 Live Webcam Studio (Stable)**
-  - Zero-copy `AVCaptureSession` → `MTKView` Metal GPU preview with 320px Apple Vision tracking & EMA smoothing
 
 - **🛡️ Built-in Offline NSFW Guard**
   - Native CoreML FP16 Marqo `nsfw_2` classifier (`NSFWGuard.mlpackage`, **~2.9 ms / frame** on Apple Silicon)
