@@ -16,9 +16,34 @@ FaceFusionMac 基于开源项目 [FaceFusion](https://github.com/facefusion/face
 
 [下载 v1.0.9 Beta](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.9-beta) · [下载稳定版](https://github.com/ChensirJ/FaceFusionMac/releases/latest)
 
-打开 DMG，将 **FaceFusionMac Beta** 拖入「应用程序」。测试版要求 Apple Silicon Mac 和 macOS 14 或更新版本，随包提供部分 Core ML 模型。图片工坊有独立的「换脸」和「换头」按钮，没有实时摄像头入口。下方截图和功能列表对应稳定版。
+### 安装和测试轻量版
 
-**换头仍是实验功能。** 本版减少了耳侧和下颌的残边，未收入后续发丝抠图和背景修补实验。DMG 不包含换头生成环境。在其他 Mac 上使用「换头」前，需要准备兼容的本地环境，并在启动应用进程时设置 `FACEFUSION_HEAD_RUNTIME`。仅安装 DMG 不会启用换头。
+1. 在运行 macOS 14 或更新版本的 Apple Silicon Mac 上，从测试版 Release 下载 `FaceFusionMac-v1.0.9-beta-macos-arm64.dmg`。把同名 `.sha256` 文件放到同一目录，并在该目录运行 `shasum -a 256 -c FaceFusionMac-v1.0.9-beta-macos-arm64.dmg.sha256` 校验。
+2. 打开 DMG，将 **FaceFusionMac Beta** 拖入「应用程序」，然后推出磁盘映像。替换前先退出正在运行的旧版。应用采用临时签名，未经过 Apple 公证。
+3. 在「图片工坊」添加参考照片，再选择目标照片。建议先点「换脸」，用「对比原图」检查，再导出图片。本测试版请先用随包的 **HyperSwap 1A 256**，旧界面中的其他模型选项可能需要额外文件。测试版没有实时摄像头入口，下方截图和功能列表对应稳定版。
+
+DMG 随包提供 **9 个 Core ML 组件**：ArcFace、FaceParser、HyperSwap 1A 256、GFPGAN 1.4、MODNet、RMBG 1.4、RealESRGAN 2×、Wav2Lip 96、NSFW Guard。这**不是 9 个换脸模型**。「换脸」可用随包模型，不需要另配 Python 换头环境。
+
+### 可选：用已有的本地环境启用「换头」
+
+```text
+HeadRuntime/
+├── venv/bin/python
+├── venv/bin/mflux-generate-flux2-edit
+├── klein-4b-4bit/
+└── head-swap.safetensors
+```
+
+已测环境使用 Python 3.12 和 mflux 0.24.0，还需要兼容的本地 FLUX.2 Klein 4B 4-bit 权重和换头适配器。轻量 DMG 不包含这些文件，也不会自动下载。配置后先退出 App，再从终端用运行环境的绝对路径启动：
+
+```bash
+FACEFUSION_HEAD_RUNTIME="/绝对路径/HeadRuntime" \
+  "/Applications/FaceFusionMac Beta.app/Contents/MacOS/FaceFusionMac"
+```
+
+如果提示「本地换头运行环境不完整」，检查上面的四个路径，并确认 `venv/bin/python` 可执行。如果加载后生成失败，检查本地环境能否导入 `mlx.core` 和 `mflux`，以及模型分片是否齐全。不配置这些文件也可以继续用「换脸」。
+
+**已知限制：**「换头」要跑多轮本地生成，比「换脸」慢。v1.0.9 Beta 减少了耳侧和下颌的残边，但发际线和复杂长发仍可能有痕迹。后续发丝抠图和背景修补实验不在这个包里。
 
 ---
 

@@ -16,9 +16,34 @@ FaceFusionMac is derived from the open-source [FaceFusion](https://github.com/fa
 
 [Download v1.0.9 Beta](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.9-beta) · [Stable releases](https://github.com/ChensirJ/FaceFusionMac/releases/latest)
 
-Open the DMG and drag **FaceFusionMac Beta** to **Applications**. The beta requires macOS 14 or later on Apple Silicon. It ships with selected Core ML models and has separate **Swap Face** and **Swap Head** controls in Photo Studio. It does not have a Live Webcam tab. The screenshots and feature list below describe the stable release.
+### Install and test the lightweight beta
 
-**Head swap is experimental.** This release reduces residual edges around the ear and jaw. It does not include the newer hair-matting or background-repair experiments. The head-generation runtime is not bundled: on another Mac, configure a compatible local runtime and set `FACEFUSION_HEAD_RUNTIME` in the app process environment. Installing the DMG alone is not enough to enable head swap.
+1. On an Apple Silicon Mac running macOS 14 or later, download `FaceFusionMac-v1.0.9-beta-macos-arm64.dmg` from the beta release. Put its `.sha256` file beside it and run `shasum -a 256 -c FaceFusionMac-v1.0.9-beta-macos-arm64.dmg.sha256` from that folder to check integrity.
+2. Open the DMG, drag **FaceFusionMac Beta** to **Applications**, then eject the DMG. Quit any running copy before replacing it. The app is ad-hoc signed and is not notarized by Apple.
+3. In **Photo Studio**, add a reference photo and choose a target photo. Start with **Swap Face**, compare with the original, and export the result. Use **HyperSwap 1A 256** for this beta; other model options shown in earlier builds may require separate files. The beta has no Live Webcam tab. The screenshots and feature list below describe the stable release.
+
+The DMG bundles nine Core ML components: ArcFace, FaceParser, HyperSwap 1A 256, GFPGAN 1.4, MODNet, RMBG 1.4, RealESRGAN 2×, Wav2Lip 96, and NSFW Guard. These are **not nine face-swap models**. Swap Face uses the bundled models and does not need the separate Python head-generation runtime.
+
+### Optional: use Swap Head with an existing local runtime
+
+```text
+HeadRuntime/
+├── venv/bin/python
+├── venv/bin/mflux-generate-flux2-edit
+├── klein-4b-4bit/
+└── head-swap.safetensors
+```
+
+The tested environment used Python 3.12 and mflux 0.24.0. You need compatible local FLUX.2 Klein 4B 4-bit weights and the head-swap adapter; neither is included or downloaded by the lightweight DMG. After configuring the runtime, quit the app and launch it from Terminal with the absolute runtime directory:
+
+```bash
+FACEFUSION_HEAD_RUNTIME="/absolute/path/to/HeadRuntime" \
+  "/Applications/FaceFusionMac Beta.app/Contents/MacOS/FaceFusionMac"
+```
+
+If you see **runtime incomplete**, verify all four paths above and that `venv/bin/python` is executable. If generation fails after loading, check that the environment can import `mlx.core` and `mflux` and that all model shards are present. You can still use Swap Face without this setup.
+
+**Known limitations:** Swap Head runs several local generation steps and takes longer than Swap Face. v1.0.9 Beta reduces ear and jaw remnants; hairlines and complex long hair can still show artifacts. The newer hair-matting and background-repair experiments are not included.
 
 ---
 
