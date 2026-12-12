@@ -24,7 +24,6 @@ struct ContentView: View {
             }
         }
         .onDisappear {
-            studio.stopCamera()
             ONNXBridgeClient.shared.shutdown()
         }
     }
@@ -48,15 +47,11 @@ struct ContentView: View {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            snapshot("\(prefix)_webcam.png")
-            studio.switchWorkspace(to: .photo)
+            snapshot("\(prefix)_photo.png")
+            studio.switchWorkspace(to: .video)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                snapshot("\(prefix)_photo.png")
-                studio.switchWorkspace(to: .video)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    snapshot("\(prefix)_video.png")
-                    NSApp.terminate(nil)
-                }
+                snapshot("\(prefix)_video.png")
+                NSApp.terminate(nil)
             }
         }
     }
@@ -137,18 +132,14 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     sourceFacesCard
-                    if studio.workspaceMode == .webcam {
-                        webcamQuickCard
-                    } else {
-                        faceSwapperCard
-                        faceEnhancerCard
-                        lipSyncerCard
-                        faceEditorCard
-                        ageModifierCard
-                        colorizerCard
-                        backgroundRemoverCard
-                        extraToolsCard
-                    }
+                    faceSwapperCard
+                    faceEnhancerCard
+                    lipSyncerCard
+                    faceEditorCard
+                    ageModifierCard
+                    colorizerCard
+                    backgroundRemoverCard
+                    extraToolsCard
                 }
                 .padding(14)
             }
@@ -176,7 +167,9 @@ struct ContentView: View {
     private var sourceFacesCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(lang.t("Reference Faces (Multi-Source)", "参考人脸（支持多图融合）"), systemImage: "person.2.crop.square.stack")
+                Label(studio.workspaceMode == .photo ? lang.t("Reference Face", "参考人脸")
+                      : lang.t("Reference Faces (Multi-Source)", "参考人脸（支持多图融合）"),
+                      systemImage: "person.2.crop.square.stack")
                     .font(.subheadline.bold())
                 Spacer()
                 if !studio.sourceFaces.isEmpty {
@@ -208,7 +201,9 @@ struct ContentView: View {
                         Image(systemName: "photo.badge.plus")
                             .font(.system(size: 24))
                             .foregroundStyle(.indigo)
-                        Text(lang.t("Click or drop one or more reference faces", "点击或拖入一张/多张参考人脸"))
+                        Text(studio.workspaceMode == .photo
+                             ? lang.t("Add one reference portrait", "添加一张参考肖像")
+                             : lang.t("Click or drop one or more reference faces", "点击或拖入一张/多张参考人脸"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -270,49 +265,6 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
-    // MARK: - Minimalist Webcam Quick Card
-
-    private var webcamQuickCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(lang.t("Live Swap Settings", "实时换脸设置"), systemImage: "video.badge.checkmark")
-                .font(.subheadline.bold())
-
-            toggleRow(lang.t("Enable Live Face Swap", "开启实时换脸"), isOn: Binding(
-                get: { studio.config.swapEnabled },
-                set: { v in studio.updateConfig { $0.swapEnabled = v } }
-            ))
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(lang.t("Swapper Model (Hot-Swappable)", "换脸模型（可实时切换）"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Picker("", selection: Binding(
-                    get: { studio.config.swapModel },
-                    set: { m in studio.updateConfig { $0.swapModel = m } }
-                )) {
-                    ForEach(SwapModelType.allCases) { model in
-                        Text(model.title(lang)).tag(model)
-                    }
-                }
-                .labelsHidden()
-                .disabled(!studio.modelsReady)
-            }
-
-            toggleRow(lang.t("Auto Skin & Lighting Match", "肤色光影自动匹配"), isOn: Binding(
-                get: { studio.config.colorTransferEnabled },
-                set: { v in studio.updateConfig { $0.colorTransferEnabled = v } }
-            ))
-
-            toggleRow(lang.t("Occlusion Mask (FaceParser)", "防头发/眼镜遮挡 (FaceParser)"), isOn: Binding(
-                get: { studio.config.useFaceParserMask },
-                set: { v in studio.updateConfig { $0.useFaceParserMask = v } }
-            ))
-        }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
     // MARK: - Full Studio Cards (Photo & Video)
 
     private var faceSwapperCard: some View {
@@ -332,14 +284,14 @@ struct ContentView: View {
 
             if studio.config.swapEnabled {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(lang.t("Swapper Model (9 Native CoreML)", "换脸模型（9 款原生 CoreML）"))
+                    Text(lang.t("Face Swap Model", "换脸模型"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Picker("", selection: Binding(
                         get: { studio.config.swapModel },
                         set: { m in studio.updateConfig { $0.swapModel = m } }
                     )) {
-                        ForEach(SwapModelType.allCases) { model in
+                        ForEach(studio.availableSwapModels) { model in
                             Text(model.title(lang)).tag(model)
                         }
                     }
@@ -577,97 +529,11 @@ struct ContentView: View {
     @ViewBuilder
     private var mainStage: some View {
         switch studio.workspaceMode {
-        case .webcam:
-            webcamStage
         case .photo:
             photoStage
         case .video:
             videoStage
         }
-    }
-
-    private var webcamStage: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                Color.black.opacity(0.92)
-
-                if studio.isRunning {
-                    MetalPreviewView(sink: studio.metalSink)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: "video.slash")
-                            .font(.system(size: 44))
-                            .foregroundStyle(.white.opacity(0.35))
-                        Text(lang.t("Add reference faces and click \"Start Live Swap\" below", "上传参考人脸并点击下方「开启实时换脸」"))
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.6))
-                    }
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if studio.isRunning {
-                    HStack(spacing: 10) {
-                        Text(studio.config.swapEnabled ? studio.config.swapModel.shortName : lang.t("Raw Preview", "原画预览"))
-                            .font(.caption.bold())
-                            .foregroundStyle(.indigo)
-                        Text(String(format: "%.1f FPS", studio.fps))
-                            .font(.system(.caption, design: .monospaced).bold())
-                            .foregroundStyle(.green)
-                        Text(String(format: "%.1f ms", studio.inferenceMs))
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.85))
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial)
-                    .clipShape(Capsule())
-                    .padding(14)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-
-            HStack(spacing: 16) {
-                HStack(spacing: 8) {
-                    Text(lang.t("Resolution", "分辨率"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                    Picker("", selection: $studio.resolutionPreset) {
-                        ForEach(CameraController.ResolutionPreset.allCases) { preset in
-                            Text(preset.title(lang)).tag(preset)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 145)
-                    .disabled(studio.isRunning)
-                }
-
-                Toggle(lang.t("Mirror", "镜像反转"), isOn: Binding(get: { studio.isMirrored }, set: { studio.updateMirror($0) }))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-
-                Spacer()
-
-                Button(action: { studio.toggleCamera() }) {
-                    HStack(spacing: 6) {
-                        Image(systemName: studio.isRunning ? "stop.fill" : "video.fill")
-                        Text(studio.isRunning ? lang.t("Stop Camera", "停止摄像头") : lang.t("Start Live Swap", "开启实时换脸"))
-                            .fontWeight(.semibold)
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(studio.isRunning ? .red : .indigo)
-                .disabled(!studio.modelsReady)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .padding(14)
     }
 
     private var photoStage: some View {
@@ -740,13 +606,31 @@ struct ContentView: View {
 
                 Spacer()
 
+                Picker("", selection: $studio.headSwapQualityPreset) {
+                    ForEach(HeadSwapQualityPreset.allCases) { preset in
+                        Text(preset.title(lang)).tag(preset)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 145)
+                .disabled(studio.isProcessingPhoto)
+
+                Button(action: { studio.runPhotoProcessing(replaceHead: true) }) {
+                    Label(lang.t("Swap Head", "换头"), systemImage: "person.crop.circle.fill")
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.bordered)
+                .disabled(studio.photoOriginal == nil || studio.sourceFaces.count != 1
+                          || studio.isProcessingPhoto || !studio.modelsReady)
+
                 Button(action: { studio.runPhotoProcessing() }) {
-                    Label(lang.t("Process Photo", "一键生成处理"), systemImage: "sparkles")
+                    Label(lang.t("Swap Face", "换脸"), systemImage: "person.crop.circle")
                         .fontWeight(.semibold)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.indigo)
-                .disabled(studio.photoOriginal == nil || studio.isProcessingPhoto || !studio.modelsReady)
+                .disabled(studio.photoOriginal == nil || studio.sourceFaces.count != 1
+                          || studio.isProcessingPhoto || !studio.modelsReady)
 
                 Button(action: { studio.exportProcessedPhoto() }) {
                     Label(lang.t("Export", "导出图片"), systemImage: "square.and.arrow.down")
@@ -821,10 +705,106 @@ struct ContentView: View {
                 return true
             }
 
+            if studio.videoProcessingMode == .headSwap {
+                HStack(spacing: 12) {
+                    Picker("", selection: $studio.videoHeadSwapEngineMode) {
+                        ForEach(VideoHeadSwapEngineMode.allCases) { mode in
+                            Text(mode.title(lang)).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 185)
+                    .disabled(studio.isProcessingVideo)
+
+                    Picker("", selection: $studio.headSwapQualityPreset) {
+                        ForEach(HeadSwapQualityPreset.allCases) { preset in
+                            Text(preset.title(lang)).tag(preset)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 140)
+                    .disabled(studio.isProcessingVideo)
+
+                    if studio.videoHeadSwapEngineMode == .perFrame {
+                        Toggle(isOn: $studio.videoHeadTemporalSmoothingEnabled) {
+                            Label(
+                                lang.t("Smooth", "平滑"),
+                                systemImage: "waveform.path"
+                            )
+                            .font(.caption.weight(.medium))
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(studio.isProcessingVideo)
+
+                        if studio.videoHeadTemporalSmoothingEnabled {
+                            Slider(value: $studio.videoHeadTemporalSmoothing, in: 0.05...0.75)
+                                .controlSize(.small)
+                                .frame(width: 75)
+                                .disabled(studio.isProcessingVideo)
+                            Text("\(Int(studio.videoHeadTemporalSmoothing * 100))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 30, alignment: .trailing)
+                        }
+                    }
+
+                    Spacer()
+
+                    if studio.headRuntimePath != nil {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                                .font(.caption)
+                            Text(
+                                studio.sourceFaces.count == 1
+                                ? lang.t("HeadRuntime ready", "换头环境已就绪")
+                                : lang.t("Select 1 reference portrait on the left", "请在左侧保留 1 张参考肖像")
+                            )
+                            .font(.caption)
+                            .foregroundStyle(studio.sourceFaces.count == 1 ? Color.secondary : Color.orange)
+                            Button(lang.t("Change…", "更改…")) {
+                                studio.pickHeadRuntimeFolder()
+                            }
+                            .controlSize(.mini)
+                            .disabled(studio.isProcessingVideo)
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .font(.caption)
+                            Text(lang.t("HeadRuntime not configured", "未配置本地换头环境"))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button(lang.t("Select HeadRuntime…", "选择换头环境…")) {
+                                studio.pickHeadRuntimeFolder()
+                            }
+                            .controlSize(.mini)
+                            .disabled(studio.isProcessingVideo)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
             HStack(spacing: 12) {
                 Button(action: { studio.pickTargetVideo() }) {
                     Label(lang.t("Open Video", "选择目标视频"), systemImage: "film.stack")
                 }
+                .disabled(studio.isProcessingVideo)
+
+                Picker("", selection: $studio.videoProcessingMode) {
+                    ForEach(VideoProcessingMode.allCases) { mode in
+                        Text(mode.title(lang)).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 170)
                 .disabled(studio.isProcessingVideo)
 
                 if !studio.videoInfoText.isEmpty {
@@ -852,12 +832,22 @@ struct ContentView: View {
                 }
 
                 Button(action: { studio.startVideoProcessing() }) {
-                    Label(lang.t("Process & Export MP4", "开始处理并导出 MP4"), systemImage: "play.fill")
-                        .fontWeight(.semibold)
+                    Label(
+                        studio.videoProcessingMode == .headSwap
+                            ? lang.t("Swap Head & Export MP4", "开始换头并导出 MP4")
+                            : lang.t("Process & Export MP4", "开始处理并导出 MP4"),
+                        systemImage: studio.videoProcessingMode == .headSwap ? "person.crop.circle.fill" : "play.fill"
+                    )
+                    .fontWeight(.semibold)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.indigo)
-                .disabled(studio.videoInputURL == nil || studio.isProcessingVideo || !studio.modelsReady)
+                .disabled(
+                    studio.videoInputURL == nil ||
+                    studio.isProcessingVideo ||
+                    !studio.modelsReady ||
+                    (studio.videoProcessingMode == .headSwap && studio.sourceFaces.count != 1)
+                )
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

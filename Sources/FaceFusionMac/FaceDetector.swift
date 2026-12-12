@@ -8,6 +8,8 @@ struct DetectedFace {
     let boundingBox: CGRect
     /// 5 alignment keypoints in top-left pixel coordinates: [leftEye, rightEye, noseTip, leftMouth, rightMouth]
     let fivePoints: [CGPoint]
+    /// Face outline in top-left pixel coordinates, ordered from cheek to cheek.
+    let contour: [CGPoint]
 
     var area: CGFloat { boundingBox.width * boundingBox.height }
     var centerX: CGFloat { boundingBox.midX }
@@ -42,7 +44,9 @@ final class FaceDetector {
                 width: bb.size.width * width,
                 height: bb.size.height * height
             )
-            detected.append(DetectedFace(boundingBox: topLeftRect, fivePoints: pts))
+            let contour = lm.faceContour?.pointsInImage(imageSize: CGSize(width: width, height: height))
+                .map { CGPoint(x: $0.x, y: height - $0.y) } ?? []
+            detected.append(DetectedFace(boundingBox: topLeftRect, fivePoints: pts, contour: contour))
         }
         return detected.sorted { $0.area > $1.area }
     }

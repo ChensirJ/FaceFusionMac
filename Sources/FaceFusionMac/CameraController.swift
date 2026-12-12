@@ -24,7 +24,7 @@ final class CameraController: NSObject, ObservableObject {
         }
         return .en
     }()
-    @Published var workspaceMode: WorkspaceMode = .webcam
+    @Published var workspaceMode: WorkspaceMode = .photo
     @Published var modelsReady: Bool = false
     @Published var isLoadingModel: Bool = false
     @Published var statusText: String = "Initializing Apple Silicon CoreML engine..."
@@ -33,10 +33,7 @@ final class CameraController: NSObject, ObservableObject {
         language = (language == .en) ? .zh : .en
         UserDefaults.standard.set(language.rawValue, forKey: "app_language")
         if modelsReady && !isRunning && !isProcessingPhoto && !isProcessingVideo {
-            statusText = language.t(
-                "CoreML Engine Ready (9 Swappers + Enhancer + Matting + 2× Upscaler + NSFW Guard)",
-                "CoreML 原生引擎就绪（9 款换脸 + 高清修复 + 抠图 + 2×超分 + NSFW 防护）"
-            )
+            statusText = modelReadyText
         }
     }
 
@@ -47,6 +44,11 @@ final class CameraController: NSObject, ObservableObject {
 
     // MARK: - Unified Pipeline Config
     @Published var config = PipelineConfig()
+    private(set) var availableSwapModels: [SwapModelType] = []
+
+    private var modelReadyText: String {
+        language.t("Core ML engine ready", "Core ML 引擎就绪")
+    }
 
     // MARK: - Webcam State
     let metalSink = MetalFrameSink()
@@ -70,6 +72,12 @@ final class CameraController: NSObject, ObservableObject {
     @Published var videoOutputURL: URL?
     @Published var lipSyncAudioURL: URL?
     @Published var videoCodec: VideoExportCodec = .h264
+    @Published var videoProcessingMode: VideoProcessingMode = .faceSwap
+    @Published var videoHeadSwapEngineMode: VideoHeadSwapEngineMode = .fastDriven
+    @Published var headSwapQualityPreset: HeadSwapQualityPreset = .balanced
+    @Published var videoHeadTemporalSmoothingEnabled: Bool = true
+    @Published var videoHeadTemporalSmoothing: Double = 0.35
+    @Published var headRuntimePath: String? = HeadGeneration.detectRuntimePath()
     @Published var videoPreviewFrame: CGImage?
     @Published var videoInfoText: String = ""
     @Published var videoProgress: Double = 0
@@ -119,6 +127,11 @@ final class CameraController: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        availableSwapModels = engine.availableSwapModels
+        if let first = availableSwapModels.first, !availableSwapModels.contains(config.swapModel) {
+            config.swapModel = first
+            configFlag.swapModel = first
+        }
         loadInitialModelsAsync()
     }
 
@@ -166,10 +179,7 @@ final class CameraController: NSObject, ObservableObject {
                 try self.engine.loadInitialModels(defaultModel: self.configFlag.swapModel)
                 DispatchQueue.main.async {
                     self.modelsReady = true
-                    self.statusText = self.language.t(
-                        "CoreML Engine Ready (9 Swappers + Enhancer + Matting + 2× Upscaler + NSFW Guard)",
-                        "CoreML 原生引擎就绪（9 款换脸 + 高清修复 + 抠图 + 2×超分 + NSFW 防护）"
-                    )
+                    self.statusText = self.modelReadyText
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -185,7 +195,7 @@ final class CameraController: NSObject, ObservableObject {
         let panel = NSOpenPanel()
         panel.title = "选择一张或多张参考人脸照片（多张自动融合特征）"
         panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = true
+        panel.allowsMultipleSelection = workspaceMode != .photo
         panel.canChooseDirectories = false
         if panel.runModal() == .OK {
             addSourceImages(urls: panel.urls)
@@ -209,7 +219,11 @@ final class CameraController: NSObject, ObservableObject {
             return
         }
         guard !added.isEmpty else { return }
-        sourceFaces.append(contentsOf: added)
+        if workspaceMode == .photo {
+            sourceFaces = [added[0]]
+        } else {
+            sourceFaces.append(contentsOf: added)
+        }
         rebuildSourceEmbeddings()
         if blockedCount > 0 {
             statusText = "⚠️ 已拦截 \(blockedCount) 张违规参考照片，其余已载入"
@@ -249,9 +263,6 @@ final class CameraController: NSObject, ObservableObject {
     // MARK: - Webcam Mode
 
     func switchWorkspace(to mode: WorkspaceMode) {
-        if mode != .webcam && isRunning {
-            stopCamera()
-        }
         workspaceMode = mode
     }
 
@@ -441,28 +452,58 @@ final class CameraController: NSObject, ObservableObject {
         statusText = "已载入目标图片：\(url.lastPathComponent)（\(cg.width)×\(cg.height)）"
     }
 
-    func runPhotoProcessing() {
+    func runPhotoProcessing(replaceHead: Bool = false) {
         guard let orig = photoOriginal, !isProcessingPhoto else { return }
+        guard sourceFaces.count == 1, let item = sourceFaces.first,
+              let reference = item.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            statusText = language.t("Add one reference portrait.", "请选择一张参考肖像。")
+            return
+        }
+        let snapLanguage = language
         let snapConfig = config
+        let snapHeadPreset = headSwapQualityPreset
         isProcessingPhoto = true
-        statusText = "正在用原生 CoreML 管线处理图片..."
+        statusText = replaceHead ? language.t("Replacing the head locally…", "正在本地换头（常驻加速）…")
+            : language.t("Swapping face…", "正在换脸…")
 
         mediaQueue.async { [weak self] in
             guard let self else { return }
             do {
-                try self.engine.ensurePipelineModelsLoaded(for: snapConfig)
-                let res = self.engine.processImage(orig, config: snapConfig)
+                let start = CFAbsoluteTimeGetCurrent()
+                let swapped: CGImage
+                if replaceHead {
+                    swapped = try self.engine.swapPhotoHead(in: orig, using: reference, language: snapLanguage,
+                                                           settings: snapConfig, preset: snapHeadPreset) { [weak self] phase in
+                        DispatchQueue.main.async {
+                            guard let self, self.photoOriginal === orig, self.sourceFaces.first?.id == item.id
+                            else { return }
+                            self.statusText = phase
+                        }
+                    }
+                } else {
+                    swapped = try self.engine.swapPhotoFace(in: orig, using: reference, language: snapLanguage,
+                                                           settings: snapConfig)
+                }
+                var additionalSettings = snapConfig
+                additionalSettings.swapEnabled = false
+                try self.engine.ensurePipelineModelsLoaded(for: additionalSettings)
+                let result = self.engine.processImage(swapped, config: additionalSettings).image
+                let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
                 DispatchQueue.main.async {
-                    self.photoProcessed = res.image
-                    self.photoCompareOriginal = false
-                    self.photoProcessMs = res.inferenceMs
                     self.isProcessingPhoto = false
-                    self.statusText = String(format: "图片处理完成（检测到 %d 张人脸 · 耗时 %.0f ms）", res.faceCount, res.inferenceMs)
+                    guard self.photoOriginal === orig, self.sourceFaces.first?.id == item.id else { return }
+                    self.photoProcessed = result
+                    self.photoCompareOriginal = false
+                    self.photoProcessMs = elapsed
+                    self.statusText = replaceHead ? self.language.t("Head swap ready.", "换头完成。")
+                        : self.language.t("Face swap ready.", "换脸完成。")
                 }
             } catch {
                 DispatchQueue.main.async {
                     self.isProcessingPhoto = false
-                    self.statusText = "图片处理失败：\(error.localizedDescription)"
+                    guard self.photoOriginal === orig, self.sourceFaces.first?.id == item.id else { return }
+                    self.statusText = snapLanguage.t("Photo processing failed", "图片处理失败")
+                        + " · " + error.localizedDescription
                 }
             }
         }
@@ -487,6 +528,33 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     // MARK: - Video Studio Mode
+
+    func pickHeadRuntimeFolder() {
+        let panel = NSOpenPanel()
+        panel.title = language.t("Select Local HeadRuntime Folder", "选择本地换头环境目录 (HeadRuntime)")
+        panel.message = language.t(
+            "Choose the folder containing venv/, klein-4b-4bit/, and head-swap.safetensors",
+            "请选择包含 venv/、klein-4b-4bit/ 和 head-swap.safetensors 的目录（例如 ~/FaceFusionHeadRuntime）"
+        )
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            if let valid = HeadGeneration.validateRuntime(at: url.path) {
+                HeadGeneration.setCustomRuntimePath(valid.root.path)
+                headRuntimePath = valid.root.path
+                statusText = language.t(
+                    "Head runtime configured: \(valid.root.lastPathComponent)",
+                    "已配置本地换头环境：\(valid.root.path)"
+                )
+            } else {
+                statusText = language.t(
+                    "Invalid HeadRuntime folder: missing venv, klein-4b-4bit, or head-swap.safetensors.",
+                    "所选目录不是完整的换头环境：需包含 venv/bin/mflux-generate-flux2-edit、klein-4b-4bit 与 head-swap.safetensors。"
+                )
+            }
+        }
+    }
 
     func pickTargetVideo() {
         let panel = NSOpenPanel()
@@ -538,16 +606,39 @@ final class CameraController: NSObject, ObservableObject {
 
     func startVideoProcessing() {
         guard let inputURL = videoInputURL, !isProcessingVideo else { return }
+        let snapMode = videoProcessingMode
+        let snapLanguage = language
+        let headReference: CGImage?
+        let faceReference: CGImage?
+        if snapMode == .headSwap {
+            guard sourceFaces.count == 1, let item = sourceFaces.first,
+                  let cg = item.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                statusText = language.t("Add one reference portrait for video head swap.", "视频换头需要选择一张参考肖像。")
+                return
+            }
+            headReference = cg
+            faceReference = nil
+        } else {
+            headReference = nil
+            faceReference = (sourceFaces.count == 1)
+                ? sourceFaces.first?.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                : nil
+        }
+
         let panel = NSSavePanel()
-        panel.title = "选择导出视频位置（保留原音轨）"
+        panel.title = snapLanguage.t("Export Processed Video (Preserves Audio)", "选择导出视频位置（保留原音轨）")
         panel.allowedContentTypes = [.mpeg4Movie]
         let baseName = inputURL.deletingPathExtension().lastPathComponent
-        panel.nameFieldStringValue = "\(baseName)_facefusion.mp4"
+        let suffix = (snapMode == .headSwap) ? "headswap" : "facefusion"
+        panel.nameFieldStringValue = "\(baseName)_\(suffix).mp4"
         guard panel.runModal() == .OK, let outputURL = panel.url else { return }
 
         let snapConfig = config
         let snapAudioURL = lipSyncAudioURL
         let snapCodec = videoCodec
+        let snapHeadEngineMode = videoHeadSwapEngineMode
+        let snapHeadPreset = headSwapQualityPreset
+        let snapTemporalSmoothing = videoHeadTemporalSmoothingEnabled ? videoHeadTemporalSmoothing : 0.0
         stateLock.lock()
         cancelVideoFlag = false
         stateLock.unlock()
@@ -555,8 +646,30 @@ final class CameraController: NSObject, ObservableObject {
         isProcessingVideo = true
         videoOutputURL = nil
         videoProgress = 0
-        videoFrameText = "正在加载模型并初始化硬件编码器..."
-        statusText = "正在异步流水线处理视频（\(snapCodec == .hevc ? "HEVC" : "H.264") 硬件编码 + 保留原音轨）..."
+        if snapMode == .headSwap {
+            if snapHeadEngineMode == .fastDriven {
+                videoFrameText = snapLanguage.t(
+                    "Preparing 1st-frame FLUX.2 head swap + LivePortrait 3D driver…",
+                    "正在初始化首帧 FLUX.2 换头 + LivePortrait 3D 神经驱动…"
+                )
+                statusText = snapLanguage.t(
+                    "Processing LivePortrait driven video head swap…",
+                    "正在执行 LivePortrait 视频换头（首帧去眼镜换头 + 512px 表情与口型驱动）…"
+                )
+            } else {
+                videoFrameText = snapLanguage.t(
+                    "Starting persistent local head-swap worker…",
+                    "正在启动常驻本地换头模型进程（含 Prompt 缓存）…"
+                )
+                statusText = snapLanguage.t(
+                    "Processing video head swap (persistent worker + temporal smoothing)…",
+                    "正在执行逐帧视频换头（常驻进程 + Prompt 缓存\(snapTemporalSmoothing > 0.01 ? " + 时序平滑" : "")）…"
+                )
+            }
+        } else {
+            videoFrameText = snapLanguage.t("Loading models and hardware encoder…", "正在加载模型并初始化硬件编码器...")
+            statusText = "正在异步流水线处理视频（\(snapCodec == .hevc ? "HEVC" : "H.264") 硬件编码 + 保留原音轨）..."
+        }
 
         mediaQueue.async { [weak self] in
             guard let self else { return }
@@ -566,6 +679,12 @@ final class CameraController: NSObject, ObservableObject {
                     outputURL: outputURL,
                     codec: snapCodec,
                     lipSyncAudioURL: snapAudioURL,
+                    faceSwapReference: faceReference,
+                    headSwapReference: headReference,
+                    headSwapEngineMode: snapHeadEngineMode,
+                    headSwapQualityPreset: snapHeadPreset,
+                    headSwapTemporalSmoothing: snapTemporalSmoothing,
+                    language: snapLanguage,
                     engine: self.engine,
                     config: snapConfig,
                     isCancelled: { [weak self] in
@@ -575,13 +694,22 @@ final class CameraController: NSObject, ObservableObject {
                         self.stateLock.unlock()
                         return c
                     },
+                    onPhase: { [weak self] phase in
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.videoFrameText = phase
+                            self.statusText = phase
+                        }
+                    },
                     onProgress: { [weak self] prog, frameIdx, total, exportFps, etaSec, preview in
                         DispatchQueue.main.async {
                             guard let self else { return }
                             self.videoProgress = prog
+                            let fpsFormat = exportFps < 1.0 ? "%.2f" : "%.1f"
+                            let fpsStr = String(format: fpsFormat, exportFps)
                             self.videoFrameText = String(
-                                format: "已处理 %d / ~%d 帧 (%d%%) · %.1f 帧/秒 · 剩余约 %.0f 秒",
-                                frameIdx, total, Int(prog * 100), exportFps, etaSec
+                                format: "已处理 %d / ~%d 帧 (%d%%) · %@ 帧/秒 · 剩余约 %.0f 秒",
+                                frameIdx, total, Int(prog * 100), fpsStr, etaSec
                             )
                             if let preview { self.videoPreviewFrame = preview }
                         }

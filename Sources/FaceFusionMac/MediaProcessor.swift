@@ -82,18 +82,76 @@ final class MediaProcessor {
         outputURL: URL,
         codec: VideoExportCodec = .h264,
         lipSyncAudioURL: URL? = nil,
+        faceSwapReference: CGImage? = nil,
+        headSwapReference: CGImage? = nil,
+        headSwapEngineMode: VideoHeadSwapEngineMode = .fastDriven,
+        headSwapQualityPreset: HeadSwapQualityPreset = .balanced,
+        headSwapTemporalSmoothing: Double = 0.35,
+        language: AppLanguage = .zh,
         engine: CoreMLSwapEngine,
         config: PipelineConfig,
         isCancelled: @escaping () -> Bool,
+        onPhase: ((String) -> Void)? = nil,
         onProgress: @escaping (_ progress: Double, _ frameIndex: Int, _ totalFrames: Int, _ exportFps: Double, _ etaSec: Double, _ preview: CGImage?) -> Void
     ) throws {
-        try engine.ensurePipelineModelsLoaded(for: config)
+        let isHeadSwap = (headSwapReference != nil)
+        let isFastDrivenHead = (isHeadSwap && headSwapEngineMode == .fastDriven)
+        let isPerFrameHead = (isHeadSwap && headSwapEngineMode == .perFrame)
+        let isHQFaceSwap = (!isHeadSwap && faceSwapReference != nil && config.swapEnabled && config.faceSelector == .largest)
+        var effectiveConfig = config
+        if isHeadSwap || isHQFaceSwap {
+            effectiveConfig.swapEnabled = false
+        }
+        try engine.ensurePipelineModelsLoaded(for: effectiveConfig)
+
+        let headSession: CoreMLSwapEngine.VideoHeadSwapSession?
+        let fastHeadSession: CoreMLSwapEngine.FastDrivenHeadSwapSession?
+        if isPerFrameHead, let ref = headSwapReference {
+            headSession = try engine.makeVideoHeadSwapSession(
+                using: ref,
+                language: language,
+                temporalSmoothing: headSwapTemporalSmoothing,
+                preset: headSwapQualityPreset,
+                phaseChanged: onPhase
+            )
+            fastHeadSession = nil
+        } else if isFastDrivenHead, let ref = headSwapReference {
+            headSession = nil
+            fastHeadSession = try engine.makeFastDrivenHeadSwapSession(
+                using: ref,
+                language: language,
+                preset: headSwapQualityPreset,
+                phaseChanged: onPhase
+            )
+        } else {
+            headSession = nil
+            fastHeadSession = nil
+        }
+        defer {
+            headSession?.close()
+            fastHeadSession?.close()
+        }
+
+        let faceSession: CoreMLSwapEngine.VideoFaceSwapSession?
+        if isHQFaceSwap, let ref = faceSwapReference {
+            onPhase?(language.t("Preparing high-quality face swap session…", "正在初始化高清视频换脸管线（语义遮罩 + 轮廓自适应）…"))
+            faceSession = try? engine.makeVideoFaceSwapSession(using: ref, config: config, language: language)
+            if faceSession == nil {
+                effectiveConfig.swapEnabled = config.swapEnabled
+                try engine.ensurePipelineModelsLoaded(for: effectiveConfig)
+            }
+        } else {
+            faceSession = nil
+        }
 
         var melSpec: [[Float]]?
-        if config.lipSyncEnabled {
+        if effectiveConfig.lipSyncEnabled {
             let audioSrc = lipSyncAudioURL ?? inputURL
             let extractor = AudioMelExtractor()
             melSpec = try? extractor.extractMelSpectrogram(from: audioSrc)
+            if melSpec == nil && isFastDrivenHead {
+                effectiveConfig.lipSyncEnabled = false
+            }
         }
 
         let asset = AVURLAsset(url: inputURL)
@@ -252,16 +310,18 @@ final class MediaProcessor {
                         group.leave()
                         return
                     }
-                    if let sample = audioReaderOutput.copyNextSampleBuffer() {
-                        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                        if isExternalAudio, videoDuration.isNumeric, CMTimeCompare(pts, videoDuration) > 0 {
-                            audioEnded = true
-                            audioWriterInput.markAsFinished()
-                            group.leave()
-                            return
+                    let finished = autoreleasepool { () -> Bool in
+                        if let sample = audioReaderOutput.copyNextSampleBuffer() {
+                            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                            if isExternalAudio, videoDuration.isNumeric, CMTimeCompare(pts, videoDuration) > 0 {
+                                return true
+                            }
+                            audioWriterInput.append(sample)
+                            return false
                         }
-                        audioWriterInput.append(sample)
-                    } else {
+                        return true
+                    }
+                    if finished {
                         audioEnded = true
                         audioWriterInput.markAsFinished()
                         group.leave()
@@ -272,7 +332,9 @@ final class MediaProcessor {
         }
 
         // 2. Determine whether we can use the Zero-Copy GPU + Accelerate fast path (now works EVEN for rotated iPhone videos!)
-        let canUseFastGPUPath = config.swapEnabled &&
+        let canUseFastGPUPath = !isHeadSwap &&
+            faceSession == nil &&
+            config.swapEnabled &&
             config.faceSelector == .largest &&
             config.enhancerModel == .none &&
             !config.lipSyncEnabled &&
@@ -293,9 +355,28 @@ final class MediaProcessor {
         var ringBuffer: [(pb: CVPixelBuffer, pts: CMTime)] = []
         var producerFinished = false
         var nsfwDetected = false
+        var producerError: Error? = nil
         let nsfwCheckInterval = max(1, Int(nominalFps.rounded()))
         let freeSlots = DispatchSemaphore(value: 3)
         let readyFrames = DispatchSemaphore(value: 0)
+
+        let cancelWatcher: DispatchSourceTimer?
+        if headSession != nil || fastHeadSession != nil {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+            timer.setEventHandler {
+                if isCancelled() {
+                    headSession?.cancel()
+                    fastHeadSession?.cancel()
+                    timer.cancel()
+                }
+            }
+            timer.resume()
+            cancelWatcher = timer
+        } else {
+            cancelWatcher = nil
+        }
+        defer { cancelWatcher?.cancel() }
 
         let srgb = CGColorSpaceCreateDeviceRGB()
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -315,91 +396,152 @@ final class MediaProcessor {
             var frameIdx = 0
 
             while !isCancelled() {
-                guard let sample = videoReaderOutput.copyNextSampleBuffer() else { break }
-                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                guard let pb = CMSampleBufferGetImageBuffer(sample) else { continue }
-
-                // Timed wait so Cancel wakes up within 50ms and NEVER deadlocks!
-                var acquired = false
-                while !isCancelled() {
-                    if freeSlots.wait(timeout: .now() + 0.05) == .success {
-                        acquired = true
-                        break
+                var shouldBreak = false
+                autoreleasepool {
+                    guard let sample = videoReaderOutput.copyNextSampleBuffer() else {
+                        shouldBreak = true
+                        return
                     }
-                }
-                if !acquired || isCancelled() {
-                    if acquired { freeSlots.signal() }
-                    break
-                }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                    guard let pb = CMSampleBufferGetImageBuffer(sample) else { return }
 
-                var outPB: CVPixelBuffer? = nil
-                var previewFrame: CGImage? = nil
+                    // Timed wait so Cancel wakes up within 50ms and NEVER deadlocks!
+                    var acquired = false
+                    while !isCancelled() {
+                        if freeSlots.wait(timeout: .now() + 0.05) == .success {
+                            acquired = true
+                            break
+                        }
+                    }
+                    if !acquired || isCancelled() {
+                        if acquired { freeSlots.signal() }
+                        shouldBreak = true
+                        return
+                    }
 
-                var baseCI = CIImage(cvPixelBuffer: pb)
-                if !preferredTransform.isIdentity {
-                    if let orientation = Self.orientation(from: preferredTransform) {
-                        baseCI = baseCI.oriented(orientation)
+                    var outPB: CVPixelBuffer? = nil
+                    var previewFrame: CGImage? = nil
+
+                    var baseCI = CIImage(cvPixelBuffer: pb)
+                    if !preferredTransform.isIdentity {
+                        if let orientation = Self.orientation(from: preferredTransform) {
+                            baseCI = baseCI.oriented(orientation)
+                        } else {
+                            // Fallback for non-90-degree arbitrary transforms: conjugate by Y-flip to match CIImage bottom-left coords
+                            let h = baseCI.extent.height
+                            let flipY = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
+                            let conjugated = flipY.concatenating(preferredTransform).concatenating(flipY)
+                            baseCI = baseCI.transformed(by: conjugated)
+                        }
+                        let ext = baseCI.extent
+                        if ext.origin.x != 0 || ext.origin.y != 0 {
+                            baseCI = baseCI.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
+                        }
+                    }
+
+                    // Sample ~1 frame/sec for local CoreML NSFW safety check (~2.9 ms overhead)
+                    if frameIdx % nsfwCheckInterval == 0, engine.isNSFW(baseCI) {
+                        ringLock.lock()
+                        nsfwDetected = true
+                        ringLock.unlock()
+                        freeSlots.signal()
+                        shouldBreak = true
+                        return
+                    }
+
+                    if canUseFastGPUPath {
+                        let (blendedCI, _) = engine.processCIImageFast(baseCI, config: config)
+                        outPB = self.renderCIImageToPixelBuffer(blendedCI, pool: adaptor.pixelBufferPool, width: outW, height: outH, colorSpace: srgb)
+                        if frameIdx % 18 == 0 {
+                            let scale = min(1.0, 480.0 / max(1.0, blendedCI.extent.width))
+                            let thumbCI = blendedCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                            previewFrame = self.ciContext.createCGImage(thumbCI, from: thumbCI.extent)
+                        }
+                    } else if let frameCG = self.ciContext.createCGImage(baseCI, from: baseCI.extent) {
+                        let workingFrame: CGImage
+                        if let headSession {
+                            do {
+                                workingFrame = try headSession.processFrame(frameCG, settings: config).image
+                            } catch {
+                                if !isCancelled() {
+                                    ringLock.lock()
+                                    producerError = error
+                                    ringLock.unlock()
+                                }
+                                freeSlots.signal()
+                                shouldBreak = true
+                                return
+                            }
+                        } else if let fastHeadSession {
+                            do {
+                                workingFrame = try fastHeadSession.processFrame(frameCG, settings: config)
+                            } catch {
+                                if !isCancelled() {
+                                    ringLock.lock()
+                                    producerError = error
+                                    ringLock.unlock()
+                                }
+                                freeSlots.signal()
+                                shouldBreak = true
+                                return
+                            }
+                        } else if let faceSession {
+                            workingFrame = faceSession.processFrame(frameCG, settings: config)
+                        } else {
+                            workingFrame = frameCG
+                        }
+
+                        let audioTensor = melSpec.flatMap {
+                            AudioMelExtractor.makeWav2LipAudioTensor(
+                                melSpec: $0,
+                                timeSeconds: CMTimeGetSeconds(pts),
+                                weight: Float(effectiveConfig.lipSyncWeight)
+                            )
+                        }
+                        let needsPostPipeline = (!isHeadSwap && faceSession == nil) ||
+                            effectiveConfig.enhancerModel != .none ||
+                            effectiveConfig.lipSyncEnabled ||
+                            effectiveConfig.ageModifierEnabled ||
+                            effectiveConfig.hasActiveFaceEditorOffsets ||
+                            effectiveConfig.colorizerEnabled ||
+                            effectiveConfig.bgRemoverModel != .none ||
+                            effectiveConfig.frameEnhancerModel != .none ||
+                            effectiveConfig.debuggerEnabled
+
+                        let processed = needsPostPipeline
+                            ? engine.processImage(workingFrame, config: effectiveConfig, audioMelTensor: audioTensor).image
+                            : workingFrame
+                        outPB = self.makePixelBuffer(from: processed, pool: adaptor.pixelBufferPool, width: outW, height: outH)
+                        if isHeadSwap || frameIdx % 12 == 0 {
+                            let pCI = CIImage(cgImage: processed)
+                            let scale = min(1.0, 480.0 / max(1.0, pCI.extent.width))
+                            let thumbCI = pCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                            previewFrame = self.ciContext.createCGImage(thumbCI, from: thumbCI.extent)
+                        }
+                    }
+
+                    if let readyPB = outPB {
+                        ringLock.lock()
+                        ringBuffer.append((readyPB, pts))
+                        ringLock.unlock()
+                        readyFrames.signal()
                     } else {
-                        // Fallback for non-90-degree arbitrary transforms: conjugate by Y-flip to match CIImage bottom-left coords
-                        let h = baseCI.extent.height
-                        let flipY = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
-                        let conjugated = flipY.concatenating(preferredTransform).concatenating(flipY)
-                        baseCI = baseCI.transformed(by: conjugated)
+                        freeSlots.signal()
                     }
-                    let ext = baseCI.extent
-                    if ext.origin.x != 0 || ext.origin.y != 0 {
-                        baseCI = baseCI.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
-                    }
-                }
 
-                // Sample ~1 frame/sec for local CoreML NSFW safety check (~2.9 ms overhead)
-                if frameIdx % nsfwCheckInterval == 0, engine.isNSFW(baseCI) {
-                    ringLock.lock()
-                    nsfwDetected = true
-                    ringLock.unlock()
-                    freeSlots.signal()
-                    break
-                }
-
-                if canUseFastGPUPath {
-                    let (blendedCI, _) = engine.processCIImageFast(baseCI, config: config)
-                    outPB = self.renderCIImageToPixelBuffer(blendedCI, pool: adaptor.pixelBufferPool, width: outW, height: outH, colorSpace: srgb)
-                    if frameIdx % 18 == 0 {
-                        let scale = min(1.0, 480.0 / max(1.0, blendedCI.extent.width))
-                        let thumbCI = blendedCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                        previewFrame = self.ciContext.createCGImage(thumbCI, from: thumbCI.extent)
+                    frameIdx += 1
+                    if frameIdx % 60 == 0 {
+                        self.ciContext.clearCaches()
+                        engine.clearIntermediateCaches()
                     }
-                } else if let frameCG = self.ciContext.createCGImage(baseCI, from: baseCI.extent) {
-                    let audioTensor = melSpec.flatMap {
-                        AudioMelExtractor.makeWav2LipAudioTensor(
-                            melSpec: $0,
-                            timeSeconds: CMTimeGetSeconds(pts),
-                            weight: Float(config.lipSyncWeight)
-                        )
-                    }
-                    let processed = engine.processImage(frameCG, config: config, audioMelTensor: audioTensor).image
-                    outPB = self.makePixelBuffer(from: processed, pool: adaptor.pixelBufferPool, width: outW, height: outH)
-                    if frameIdx % 12 == 0 {
-                        previewFrame = processed
-                    }
+                    let elapsed = max(0.01, CFAbsoluteTimeGetCurrent() - startTime)
+                    let exportFps = Double(frameIdx) / elapsed
+                    let prog = min(0.99, max(0.0, CMTimeGetSeconds(pts) / durationSec))
+                    let remainingFrames = max(0, estTotalFrames - frameIdx)
+                    let etaSec = (exportFps > 0.1) ? Double(remainingFrames) / exportFps : 0
+                    onProgress(prog, frameIdx, estTotalFrames, exportFps, etaSec, previewFrame)
                 }
-
-                if let readyPB = outPB {
-                    ringLock.lock()
-                    ringBuffer.append((readyPB, pts))
-                    ringLock.unlock()
-                    readyFrames.signal()
-                } else {
-                    freeSlots.signal()
-                }
-
-                frameIdx += 1
-                let elapsed = max(0.01, CFAbsoluteTimeGetCurrent() - startTime)
-                let exportFps = Double(frameIdx) / elapsed
-                let prog = min(0.99, max(0.0, CMTimeGetSeconds(pts) / durationSec))
-                let remainingFrames = max(0, estTotalFrames - frameIdx)
-                let etaSec = (exportFps > 0.1) ? Double(remainingFrames) / exportFps : 0
-                onProgress(prog, frameIdx, estTotalFrames, exportFps, etaSec, previewFrame)
+                if shouldBreak { break }
             }
         }
 
@@ -432,7 +574,9 @@ final class MediaProcessor {
                 ringLock.unlock()
 
                 if let item {
-                    adaptor.append(item.pb, withPresentationTime: item.pts)
+                    _ = autoreleasepool {
+                        adaptor.append(item.pb, withPresentationTime: item.pts)
+                    }
                     freeSlots.signal()
                 } else if done {
                     consumerEnded = true
@@ -447,11 +591,14 @@ final class MediaProcessor {
 
         group.wait()
 
-        if isCancelled() || nsfwDetected {
+        if isCancelled() || nsfwDetected || producerError != nil {
             reader.cancelReading()
             audioReader?.cancelReading()
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: outputURL)
+            if let producerError {
+                throw producerError
+            }
             if nsfwDetected {
                 throw NSError(domain: "MediaProcessor", code: -5, userInfo: [
                     NSLocalizedDescriptionKey: "⚠️ 检测到违规/NSFW视频画面，已自动中止导出"

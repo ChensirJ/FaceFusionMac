@@ -10,22 +10,75 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 }
 
 enum WorkspaceMode: String, CaseIterable, Identifiable {
-    case webcam = "Live Webcam"
     case photo = "Photo Studio"
     case video = "Video Studio"
     var id: String { rawValue }
     var icon: String {
         switch self {
-        case .webcam: return "video.fill"
         case .photo: return "photo.fill"
         case .video: return "film.fill"
         }
     }
     func title(_ lang: AppLanguage) -> String {
         switch self {
-        case .webcam: return lang.t("Live Webcam", "实时摄像头")
         case .photo: return lang.t("Photo Studio", "图片工坊")
         case .video: return lang.t("Video Studio", "视频工坊")
+        }
+    }
+}
+
+enum VideoProcessingMode: String, CaseIterable, Identifiable {
+    case faceSwap = "Face Swap"
+    case headSwap = "Head Swap"
+    var id: String { rawValue }
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .faceSwap: return lang.t("Face Swap", "视频换脸")
+        case .headSwap: return lang.t("Head Swap", "视频换头")
+        }
+    }
+}
+
+enum HeadSwapQualityPreset: String, CaseIterable, Identifiable {
+    case fast = "Fast (448px · 4 Steps)"
+    case balanced = "Balanced (512px · 4 Steps)"
+    case quality = "HD (608px · 6 Steps)"
+    var id: String { rawValue }
+
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .fast: return lang.t("Fast (448px · 4s)", "极速 (448px · 4步)")
+        case .balanced: return lang.t("Balanced (512px · 4s)", "均衡 (512px · 4步)")
+        case .quality: return lang.t("HD (608px · 6s)", "高清 (608px · 6步)")
+        }
+    }
+
+    var maxEdge: Double {
+        switch self {
+        case .fast: return 448.0
+        case .balanced: return 512.0
+        case .quality: return 608.0
+        }
+    }
+
+    var steps: Int {
+        switch self {
+        case .fast: return 4
+        case .balanced: return 4
+        case .quality: return 6
+        }
+    }
+}
+
+enum VideoHeadSwapEngineMode: String, CaseIterable, Identifiable {
+    case fastDriven = "Fast Driven"
+    case perFrame = "Per-Frame Diffusion"
+    var id: String { rawValue }
+
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .fastDriven: return lang.t("LivePortrait Driven (1st Frame)", "LivePortrait 驱动 (首帧换头)")
+        case .perFrame: return lang.t("Per-Frame FLUX.2 (Short Clip)", "逐帧生成 (短视频精修)")
         }
     }
 }

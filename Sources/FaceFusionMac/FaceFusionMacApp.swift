@@ -12,6 +12,7 @@ struct FaceFusionMacApp: App {
             queue: .main
         ) { _ in
             ONNXBridgeClient.shared.shutdown()
+            HeadGeneration.releaseSharedSession()
         }
     }
 

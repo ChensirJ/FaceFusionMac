@@ -5,6 +5,7 @@ import CoreImage
 import CoreML
 import Foundation
 import Metal
+import Vision
 
 /// Unified Native Apple Silicon CoreML + Metal FaceFusion Engine.
 /// Supports:
@@ -72,6 +73,26 @@ final class CoreMLSwapEngine {
     }
 
     // MARK: - Model Loading (Lazy + Disk-Cached .mlmodelc)
+
+    var availableSwapModels: [SwapModelType] {
+        SwapModelType.allCases.filter { type in
+            guard hasModel(named: type.packageName) else { return false }
+            switch type.family {
+            case .hyperSwap: return true
+            case .simSwap: return hasModel(named: "CrossFaceSimSwap")
+            case .hifiFace: return hasModel(named: "CrossFaceHiFiFace")
+            case .ghost: return hasModel(named: "CrossFaceGhost")
+            case .inSwapper:
+                return FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("inswapper_emap.bin").path)
+            }
+        }
+    }
+
+    private func hasModel(named name: String) -> Bool {
+        ["mlmodelc", "mlpackage"].contains { ext in
+            FileManager.default.fileExists(atPath: modelDir.appendingPathComponent(name + "." + ext).path)
+        }
+    }
 
     func loadInitialModels(defaultModel: SwapModelType = .hyperSwap1A) throws {
         let config = Self.makeConfig()
@@ -260,16 +281,8 @@ final class CoreMLSwapEngine {
                   let points = detector.detectPrimaryFace5Points(in: cgImage)
             else { continue }
 
-            let dstPts = WarpTemplate.scaled(WarpTemplate.arcface112v2, size: 112)
-            let matrix = estimateSimilarityTransform(from: points, to: dstPts)
-            guard let warped = warpCGImage(cgImage, transform: matrix, outputSize: 112),
-                  let inputArray = cgImageToArcFaceArray(warped, size: 112)
-            else { continue }
-
-            if let arcOut = try? arcFace.prediction(from: MLDictionaryFeatureProvider(dictionary: ["input": inputArray])),
-               let rawEmbArray = arcOut.featureValue(for: "output")?.multiArrayValue {
-                let srcPtr = rawEmbArray.dataPointer.assumingMemoryBound(to: Float.self)
-                for i in 0..<512 { sumVec[i] += srcPtr[i] }
+            if let embedding = try? arcFaceEmbedding(for: cgImage, points: points, model: arcFace) {
+                for i in 0..<512 { sumVec[i] += embedding[i] }
                 validCount += 1
             }
         }
@@ -292,6 +305,17 @@ final class CoreMLSwapEngine {
 
         try? ensureSourceEmbeddingReady(for: activeModel.family)
         return validCount
+    }
+
+    private func arcFaceEmbedding(for image: CGImage, points: [CGPoint], model: MLModel) throws -> [Float]? {
+        let landmarks = WarpTemplate.scaled(WarpTemplate.arcface112v2, size: 112)
+        let matrix = estimateSimilarityTransform(from: points, to: landmarks)
+        guard let warped = warpCGImage(image, transform: matrix, outputSize: 112),
+              let input = cgImageToArcFaceArray(warped, size: 112),
+              let result = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["input": input]))
+                  .featureValue(for: "output")?.multiArrayValue,
+              result.count == 512 else { return nil }
+        return (0..<512).map { result[$0].floatValue }
     }
 
     private func ensureSourceEmbeddingReady(for family: SwapModelFamily) throws {
@@ -354,6 +378,12 @@ final class CoreMLSwapEngine {
 
     func resetDetectorSmoothing() {
         detector.resetSmoothing()
+    }
+
+    func clearIntermediateCaches() {
+        inferenceLock.lock()
+        ciContext.clearCaches()
+        inferenceLock.unlock()
     }
 
     /// Ultra-fast Zero-Copy GPU + Accelerate real-time webcam pipeline.
@@ -939,6 +969,1016 @@ final class CoreMLSwapEngine {
 
     // MARK: - Stage 1: Face Swap
 
+    func swapPhotoHead(in target: CGImage, using reference: CGImage, language: AppLanguage,
+                       settings: PipelineConfig? = nil,
+                       preset: HeadSwapQualityPreset = .balanced,
+                       phaseChanged: ((String) -> Void)? = nil) throws -> CGImage {
+        func failure(_ english: String, _ chinese: String) -> NSError {
+            NSError(domain: "FaceFusionMac.PhotoHead", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: language.t(english, chinese)])
+        }
+        guard let sourceFace = detector.detectAllFaces(in: reference).first,
+              let targetFace = detector.detectAllFaces(in: target).first,
+              targetFace.contour.count == 17 else {
+            throw failure("Use photos with two clear portraits.", "请使用两张清晰的人像照片。")
+        }
+        try ensureAuxModelLoaded("FaceParser")
+        guard let parser = getAuxModel("FaceParser") else {
+            throw failure("The head segmentation model is unavailable.", "头部分割模型不可用。")
+        }
+        let preparedReference: CGImage
+        let referenceHasEyewear: Bool
+        do {
+            inferenceLock.lock()
+            defer { inferenceLock.unlock() }
+            guard let matte = photoHeadMask(in: reference, face: sourceFace, parser: parser) else {
+                throw failure("Could not isolate the reference head.", "无法分割参考图的头部。")
+            }
+            let refEyeTransform = estimateSimilarityTransform(
+                from: sourceFace.fivePoints,
+                to: WarpTemplate.scaled(WarpTemplate.ffhq512, size: 512)
+            )
+            referenceHasEyewear = warpCGImage(reference, transform: refEyeTransform, outputSize: 512)
+                .flatMap { runFaceParserMask(on: $0, model: parser, outputSize: 512, blurRadius: 0, selection: .eyewear) }
+                .map { maskHasEyewear($0) } ?? false
+            let input = CIImage(cgImage: reference)
+            let neutral = CIImage(color: CIColor(red: 0.49, green: 0.49, blue: 0.49))
+                .cropped(to: input.extent)
+            let isolated = input.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: neutral, kCIInputMaskImageKey: matte
+            ])
+            guard let image = ciContext.createCGImage(isolated, from: input.extent) else {
+                throw failure("Could not prepare the reference head.", "无法准备参考图的头部。")
+            }
+            preparedReference = image
+        }
+        phaseChanged?(language.t("Loading the local model and generating the head…", "正在加载本地模型并生成头部…"))
+        let generated = try HeadGeneration.render(
+            target: target,
+            reference: preparedReference,
+            language: language,
+            removeTargetEyewear: !referenceHasEyewear,
+            preset: preset
+        )
+        phaseChanged?(language.t("Blending hair and face edges…", "正在融合头发和脸部边缘…"))
+        guard let generatedFace = detector.detectAllFaces(in: generated).first else {
+            throw failure("The generated image has no identifiable face.", "换头结果未检测到人脸。")
+        }
+
+        let composited: CGImage
+        do {
+            inferenceLock.lock()
+            defer { inferenceLock.unlock() }
+            let background = CIImage(cgImage: target)
+            let bounds = background.extent
+            let generatedImage = CIImage(cgImage: generated)
+            let scale = CGAffineTransform(scaleX: bounds.width / generatedImage.extent.width,
+                                          y: bounds.height / generatedImage.extent.height)
+            guard let matte = buildHeadCompositeMatte(
+                target: target,
+                targetFace: targetFace,
+                generated: generated,
+                generatedFace: generatedFace,
+                parser: parser
+            ) else {
+                throw failure("Could not isolate the replacement head.", "无法从生成结果中分割头部。")
+            }
+            let result = generatedImage.transformed(by: scale)
+                .applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: background, kCIInputMaskImageKey: matte
+                ])
+            guard let image = ciContext.createCGImage(result, from: bounds, format: .RGBA8,
+                                                     colorSpace: target.colorSpace ?? srgbColorSpace) else {
+                throw failure("Could not blend the head into the photo.", "无法融合换头结果。")
+            }
+            composited = image
+        }
+
+        return (try? swapPhotoFace(in: composited, using: reference, language: language, settings: settings))
+            ?? composited
+    }
+
+    /// High-quality video face-swap session matching Photo Studio fidelity:
+    /// caches reference ArcFace embedding, contour, and eyewear detection once,
+    /// then applies 512px FaceParser semantic masking, eyewear-aware replacement,
+    /// adaptive face contour reshaping, and temporal landmark/mask stabilization per frame.
+    final class VideoFaceSwapSession {
+        private let engine: CoreMLSwapEngine
+        private let referenceContour: [CGPoint]
+        private let embedding: MLMultiArray
+        private let swapper: MLModel
+        private let parser: MLModel
+        private let includeEyewear: Bool
+        private let swapConfig: PipelineConfig
+
+        private var smoothedFivePoints: [CGPoint]?
+        private var smoothedContour: [CGPoint]?
+
+        fileprivate init(
+            engine: CoreMLSwapEngine,
+            referenceContour: [CGPoint],
+            embedding: MLMultiArray,
+            swapper: MLModel,
+            parser: MLModel,
+            includeEyewear: Bool,
+            swapConfig: PipelineConfig
+        ) {
+            self.engine = engine
+            self.referenceContour = referenceContour
+            self.embedding = embedding
+            self.swapper = swapper
+            self.parser = parser
+            self.includeEyewear = includeEyewear
+            self.swapConfig = swapConfig
+        }
+
+        private func resetSmoothing() {
+            smoothedFivePoints = nil
+            smoothedContour = nil
+        }
+
+        private func smoothPoints(_ raw: [CGPoint], previous: [CGPoint]?, faceWidth: CGFloat) -> [CGPoint] {
+            guard let prev = previous, prev.count == raw.count else { return raw }
+            var maxDelta: CGFloat = 0
+            for i in 0..<raw.count {
+                let d = hypot(raw[i].x - prev[i].x, raw[i].y - prev[i].y)
+                if d > maxDelta { maxDelta = d }
+            }
+            // Snap immediately on scene cut or fast head turn to avoid lag
+            let alpha: CGFloat = (maxDelta > faceWidth * 0.14) ? 1.0 : ((maxDelta > faceWidth * 0.04) ? 0.85 : 0.65)
+            return zip(prev, raw).map { p, r in
+                CGPoint(x: p.x * (1 - alpha) + r.x * alpha, y: p.y * (1 - alpha) + r.y * alpha)
+            }
+        }
+
+        func processFrame(_ target: CGImage, settings: PipelineConfig) -> CGImage {
+            guard let rawFace = engine.detector.detectAllFaces(in: target).first,
+                  rawFace.contour.count == 17 else {
+                resetSmoothing()
+                return target
+            }
+
+            let faceWidth = max(rawFace.boundingBox.width, 1.0)
+            let fivePoints = smoothPoints(rawFace.fivePoints, previous: smoothedFivePoints, faceWidth: faceWidth)
+            let contour = smoothPoints(rawFace.contour, previous: smoothedContour, faceWidth: faceWidth)
+            smoothedFivePoints = fivePoints
+            smoothedContour = contour
+
+            let targetFace = DetectedFace(
+                boundingBox: rawFace.boundingBox,
+                fivePoints: fivePoints,
+                contour: contour
+            )
+
+            let extent = CGRect(x: 0, y: 0, width: target.width, height: target.height)
+            let box = targetFace.boundingBox
+            let region = box.insetBy(dx: -box.width * 0.23, dy: -box.height * 0.23).integral.intersection(extent)
+            let size = 512
+            let transform = estimateSimilarityTransform(
+                from: targetFace.fivePoints,
+                to: WarpTemplate.scaled(WarpTemplate.ffhq512, size: CGFloat(size))
+            )
+
+            engine.inferenceLock.lock()
+            defer { engine.inferenceLock.unlock() }
+
+            var frameSwapConfig = swapConfig
+            frameSwapConfig.colorTransferEnabled = settings.colorTransferEnabled
+
+            guard !region.isEmpty,
+                  let crop = engine.warpCGImage(target, transform: transform, outputSize: size),
+                  let faceMask = engine.runFaceParserMask(
+                    on: crop,
+                    model: parser,
+                    outputSize: size,
+                    blurRadius: 0,
+                    selection: (includeEyewear && !settings.useFaceParserMask) ? .faceAndEyewear : .face
+                  ),
+                  let patch = engine.renderFaceSwapCrop(
+                    from: target,
+                    face: targetFace,
+                    model: swapper,
+                    embedding: embedding,
+                    config: frameSwapConfig
+                  ) else {
+                return target
+            }
+
+            let inset = 9 / max(settings.maskScale, 0.75)
+            let feather = 11 * settings.maskBlur / 0.28
+            let blend = settings.swapBlend
+            let softMask = faceMask
+                .applyingFilter("CIMorphologyMinimum", parameters: [kCIInputRadiusKey: inset])
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: feather])
+                .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: faceMask])
+                .applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: blend, y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: blend, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: blend, w: 0)
+                ])
+
+            let cropFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(size))
+            let photoFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: extent.height)
+            let placement = cropFlip.concatenating(transform.inverted()).concatenating(photoFlip)
+            let renderRegion = CGRect(
+                x: region.minX,
+                y: extent.height - region.maxY,
+                width: region.width,
+                height: region.height
+            )
+            let black = CIImage(color: .black).cropped(to: renderRegion)
+            let patchImage = CIImage(cgImage: patch.result)
+            let patchFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: patchImage.extent.height)
+            let patchPlacement = patchFlip.concatenating(patch.transform.inverted()).concatenating(photoFlip)
+            let support = CIImage(color: .white).cropped(to: patchImage.extent.insetBy(dx: 3, dy: 3))
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2])
+                .cropped(to: patchImage.extent)
+                .transformed(by: patchPlacement).composited(over: black)
+            let mask = softMask.transformed(by: placement).composited(over: black)
+                .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: support])
+            let placedPatch = patchImage.transformed(by: patchPlacement)
+            let softenedPatch = patchImage.clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 4])
+                .cropped(to: patchImage.extent).transformed(by: patchPlacement)
+
+            guard let replacement = engine.ciContext.createCGImage(placedPatch, from: renderRegion),
+                  let softened = engine.ciContext.createCGImage(softenedPatch, from: renderRegion),
+                  let alpha = engine.ciContext.createCGImage(mask, from: renderRegion),
+                  let output = PhotoFaceContour.composite(
+                    original: target,
+                    replacement: replacement,
+                    softened: softened,
+                    mask: alpha,
+                    region: region,
+                    referenceContour: referenceContour,
+                    targetContour: targetFace.contour
+                  ) else {
+                return target
+            }
+            return output
+        }
+    }
+
+    func makeVideoFaceSwapSession(
+        using reference: CGImage,
+        config: PipelineConfig,
+        language: AppLanguage
+    ) throws -> VideoFaceSwapSession {
+        func failure(_ english: String, _ chinese: String) -> NSError {
+            NSError(domain: "FaceFusionMac.VideoFaceSwap", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: language.t(english, chinese)])
+        }
+        guard let referenceFace = detector.detectAllFaces(in: reference).first,
+              referenceFace.contour.count == 17 else {
+            throw failure("Use a clear reference portrait with a visible face outline.",
+                          "请选择一张清晰可见脸部轮廓的参考肖像。")
+        }
+        var swapCfg = config
+        swapCfg.swapEnabled = true
+        try ensurePipelineModelsLoaded(for: swapCfg)
+        try ensureAuxModelLoaded("FaceParser")
+        stateLock.lock()
+        let encoder = arcFaceModel
+        let swapper = swapModels[swapCfg.swapModel]
+        stateLock.unlock()
+        guard let encoder, let swapper, let parser = getAuxModel("FaceParser"),
+              let features = try arcFaceEmbedding(for: reference, points: referenceFace.fivePoints, model: encoder) else {
+            throw failure("Could not extract the reference face.", "无法提取参考人脸特征。")
+        }
+        let embedding = try Self.makeL2NormalizedArray(from: features)
+
+        let size = 512
+        let referenceTransform = estimateSimilarityTransform(
+            from: referenceFace.fivePoints,
+            to: WarpTemplate.scaled(WarpTemplate.ffhq512, size: CGFloat(size))
+        )
+        let includeEyewear: Bool
+        do {
+            inferenceLock.lock()
+            defer { inferenceLock.unlock() }
+            includeEyewear = warpCGImage(reference, transform: referenceTransform, outputSize: size)
+                .flatMap { runFaceParserMask(on: $0, model: parser, outputSize: size, blurRadius: 0, selection: .eyewear) }
+                .map { !maskHasEyewear($0) } ?? false
+        }
+
+        return VideoFaceSwapSession(
+            engine: self,
+            referenceContour: referenceFace.contour,
+            embedding: embedding,
+            swapper: swapper,
+            parser: parser,
+            includeEyewear: includeEyewear,
+            swapConfig: swapCfg
+        )
+    }
+
+    /// Long-lived video head-swap session that keeps FLUX.2 loaded across frames
+    /// and applies motion-gated temporal smoothing on both the head matte and
+    /// replaced head region to reduce inter-frame flicker without ghosting.
+    final class VideoHeadSwapSession {
+        private let engine: CoreMLSwapEngine
+        private let reference: CGImage
+        private let parser: MLModel
+        private let headSession: HeadGenerationSession
+        private let language: AppLanguage
+        private let temporalSmoothing: Double
+        private let removeTargetEyewear: Bool
+        private let preset: HeadSwapQualityPreset
+
+        private var prevFaceCenter: CGPoint?
+        private var prevFaceWidth: CGFloat?
+        private var prevMatteCG: CGImage?
+        private var prevResultCG: CGImage?
+        private var frameCounter = 0
+
+        var isPersistentWorker: Bool { headSession.isPersistentMode }
+
+        fileprivate init(
+            engine: CoreMLSwapEngine,
+            reference: CGImage,
+            parser: MLModel,
+            headSession: HeadGenerationSession,
+            language: AppLanguage,
+            temporalSmoothing: Double,
+            removeTargetEyewear: Bool,
+            preset: HeadSwapQualityPreset
+        ) {
+            self.engine = engine
+            self.reference = reference
+            self.parser = parser
+            self.headSession = headSession
+            self.language = language
+            self.temporalSmoothing = min(max(temporalSmoothing, 0.0), 0.85)
+            self.removeTargetEyewear = removeTargetEyewear
+            self.preset = preset
+        }
+
+        func cancel() {
+            headSession.cancel()
+        }
+
+        func close() {
+            headSession.close()
+        }
+
+        private func resetTemporalState() {
+            prevFaceCenter = nil
+            prevFaceWidth = nil
+            prevMatteCG = nil
+            prevResultCG = nil
+        }
+
+        func processFrame(_ target: CGImage, settings: PipelineConfig) throws -> (image: CGImage, swapped: Bool) {
+            frameCounter += 1
+            guard let targetFace = engine.detector.detectAllFaces(in: target).first,
+                  targetFace.contour.count == 17 else {
+                resetTemporalState()
+                return (target, false)
+            }
+
+            let generated = try headSession.renderFrame(
+                target: target,
+                seed: 42,
+                steps: preset.steps,
+                maxEdge: preset.maxEdge,
+                removeTargetEyewear: removeTargetEyewear
+            )
+            guard let generatedFace = engine.detector.detectAllFaces(in: generated).first else {
+                resetTemporalState()
+                return (target, false)
+            }
+
+            let faceCenter = Self.faceCenter(of: targetFace)
+            let faceWidth = max(targetFace.boundingBox.width, 1.0)
+            let motion = computeMotionParams(currentCenter: faceCenter, currentWidth: faceWidth)
+
+            let composited: CGImage
+            let effectiveMatteCG: CGImage?
+            do {
+                engine.inferenceLock.lock()
+                defer { engine.inferenceLock.unlock() }
+
+                let background = CIImage(cgImage: target)
+                let bounds = background.extent
+                let generatedImage = CIImage(cgImage: generated)
+                let scale = CGAffineTransform(
+                    scaleX: bounds.width / generatedImage.extent.width,
+                    y: bounds.height / generatedImage.extent.height
+                )
+
+                guard let rawMatte = engine.buildHeadCompositeMatte(
+                    target: target,
+                    targetFace: targetFace,
+                    generated: generated,
+                    generatedFace: generatedFace,
+                    parser: parser
+                ) else {
+                    resetTemporalState()
+                    return (target, false)
+                }
+
+                // 1. Temporal smoothing on the head segmentation matte (motion-gated EMA)
+                var effectiveMatte = rawMatte
+                if let motion, let prevMatteCG, motion.maskWeight > 0.01 {
+                    let prevMatteCI = CIImage(cgImage: prevMatteCG)
+                        .transformed(by: CGAffineTransform(translationX: motion.dx, y: motion.dy))
+                        .composited(over: CIImage(color: .black).cropped(to: bounds))
+                        .cropped(to: bounds)
+                    effectiveMatte = Self.linearBlend(
+                        current: rawMatte,
+                        previous: prevMatteCI,
+                        previousWeight: motion.maskWeight,
+                        bounds: bounds
+                    )
+                }
+
+                effectiveMatteCG = engine.ciContext.createCGImage(
+                    effectiveMatte,
+                    from: bounds,
+                    format: .L8,
+                    colorSpace: CGColorSpaceCreateDeviceGray()
+                )
+
+                let blended = generatedImage.transformed(by: scale)
+                    .applyingFilter("CIBlendWithMask", parameters: [
+                        kCIInputBackgroundImageKey: background,
+                        kCIInputMaskImageKey: effectiveMatte
+                    ])
+                guard let image = engine.ciContext.createCGImage(
+                    blended,
+                    from: bounds,
+                    format: .RGBA8,
+                    colorSpace: target.colorSpace ?? engine.srgbColorSpace
+                ) else {
+                    resetTemporalState()
+                    return (target, false)
+                }
+                composited = image
+            }
+
+            let refined = (try? engine.swapPhotoFace(
+                in: composited,
+                using: reference,
+                language: language,
+                settings: settings
+            )) ?? composited
+
+            // 2. Mild motion-gated temporal stabilization inside the head matte only
+            let finalImage: CGImage
+            if let motion, let prevResultCG, let effectiveMatteCG, motion.pixelWeight > 0.01 {
+                engine.inferenceLock.lock()
+                defer { engine.inferenceLock.unlock() }
+                let curCI = CIImage(cgImage: refined)
+                let bounds = curCI.extent
+                let alignedPrevCI = CIImage(cgImage: prevResultCG)
+                    .transformed(by: CGAffineTransform(translationX: motion.dx, y: motion.dy))
+                    .composited(over: curCI)
+                    .cropped(to: bounds)
+                let stabilized = Self.linearBlend(
+                    current: curCI,
+                    previous: alignedPrevCI,
+                    previousWeight: motion.pixelWeight,
+                    bounds: bounds
+                )
+                let headMaskCI = CIImage(cgImage: effectiveMatteCG)
+                let headOnly = stabilized.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: curCI,
+                    kCIInputMaskImageKey: headMaskCI
+                ]).cropped(to: bounds)
+                finalImage = engine.ciContext.createCGImage(
+                    headOnly,
+                    from: bounds,
+                    format: .RGBA8,
+                    colorSpace: target.colorSpace ?? engine.srgbColorSpace
+                ) ?? refined
+            } else {
+                finalImage = refined
+            }
+
+            prevFaceCenter = faceCenter
+            prevFaceWidth = faceWidth
+            prevMatteCG = effectiveMatteCG
+            prevResultCG = finalImage
+            return (finalImage, true)
+        }
+
+        private struct MotionParams {
+            let dx: CGFloat
+            let dy: CGFloat
+            let maskWeight: Double
+            let pixelWeight: Double
+        }
+
+        private func computeMotionParams(currentCenter: CGPoint, currentWidth: CGFloat) -> MotionParams? {
+            guard temporalSmoothing > 0.01,
+                  let prevCenter = prevFaceCenter,
+                  let prevWidth = prevFaceWidth else {
+                return nil
+            }
+            let widthRatioDiff = abs(currentWidth - prevWidth) / max(prevWidth, 1.0)
+            if widthRatioDiff > 0.25 {
+                return nil
+            }
+            let dxTopLeft = currentCenter.x - prevCenter.x
+            let dyTopLeft = currentCenter.y - prevCenter.y
+            let dist = hypot(dxTopLeft, dyTopLeft)
+            let maxShift = currentWidth * 0.28
+            if dist >= maxShift {
+                return nil
+            }
+            let decay = max(0.0, 1.0 - Double(dist / maxShift))
+            let maskWeight = min(0.75, temporalSmoothing * (0.45 + 0.55 * decay))
+            let pixelWeight = min(0.42, temporalSmoothing * 0.48 * decay * decay)
+            // DetectedFace points are top-left origin; CIImage is bottom-left origin.
+            return MotionParams(dx: dxTopLeft, dy: -dyTopLeft, maskWeight: maskWeight, pixelWeight: pixelWeight)
+        }
+
+        private static func faceCenter(of face: DetectedFace) -> CGPoint {
+            guard !face.fivePoints.isEmpty else {
+                return CGPoint(x: face.boundingBox.midX, y: face.boundingBox.midY)
+            }
+            var sx: CGFloat = 0
+            var sy: CGFloat = 0
+            for pt in face.fivePoints {
+                sx += pt.x
+                sy += pt.y
+            }
+            let count = CGFloat(face.fivePoints.count)
+            return CGPoint(x: sx / count, y: sy / count)
+        }
+
+        private static func linearBlend(
+            current: CIImage,
+            previous: CIImage,
+            previousWeight: Double,
+            bounds: CGRect
+        ) -> CIImage {
+            let wPrev = CGFloat(min(max(previousWeight, 0.0), 1.0))
+            let wCur = 1.0 - wPrev
+            let scaledCur = current.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: wCur, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: wCur, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: wCur, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+            ])
+            let scaledPrev = previous.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: wPrev, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: wPrev, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: wPrev, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0)
+            ])
+            return scaledCur
+                .applyingFilter("CIAdditionCompositing", parameters: [
+                    kCIInputBackgroundImageKey: scaledPrev
+                ])
+                .applyingFilter("CIColorClamp")
+                .cropped(to: bounds)
+        }
+    }
+
+    func makeVideoHeadSwapSession(
+        using reference: CGImage,
+        language: AppLanguage,
+        temporalSmoothing: Double,
+        preset: HeadSwapQualityPreset = .balanced,
+        phaseChanged: ((String) -> Void)? = nil
+    ) throws -> VideoHeadSwapSession {
+        func failure(_ english: String, _ chinese: String) -> NSError {
+            NSError(domain: "FaceFusionMac.VideoHead", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: language.t(english, chinese)])
+        }
+        guard let sourceFace = detector.detectAllFaces(in: reference).first else {
+            throw failure("Use a clear reference portrait with one visible face.", "请选择一张清晰可见的人像作为参考图。")
+        }
+        try ensureAuxModelLoaded("FaceParser")
+        guard let parser = getAuxModel("FaceParser") else {
+            throw failure("The head segmentation model is unavailable.", "头部分割模型不可用。")
+        }
+
+        phaseChanged?(language.t("Isolating reference head…", "正在分割参考图头部…"))
+        let preparedReference: CGImage
+        let referenceHasEyewear: Bool
+        do {
+            inferenceLock.lock()
+            defer { inferenceLock.unlock() }
+            guard let matte = photoHeadMask(in: reference, face: sourceFace, parser: parser) else {
+                throw failure("Could not isolate the reference head.", "无法分割参考图的头部。")
+            }
+            let refEyeTransform = estimateSimilarityTransform(
+                from: sourceFace.fivePoints,
+                to: WarpTemplate.scaled(WarpTemplate.ffhq512, size: 512)
+            )
+            referenceHasEyewear = warpCGImage(reference, transform: refEyeTransform, outputSize: 512)
+                .flatMap { runFaceParserMask(on: $0, model: parser, outputSize: 512, blurRadius: 0, selection: .eyewear) }
+                .map { maskHasEyewear($0) } ?? false
+            let input = CIImage(cgImage: reference)
+            let neutral = CIImage(color: CIColor(red: 0.49, green: 0.49, blue: 0.49))
+                .cropped(to: input.extent)
+            let isolated = input.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: neutral, kCIInputMaskImageKey: matte
+            ])
+            guard let image = ciContext.createCGImage(isolated, from: input.extent) else {
+                throw failure("Could not prepare the reference head.", "无法准备参考图的头部。")
+            }
+            preparedReference = image
+        }
+
+        phaseChanged?(language.t("Loading local FLUX.2 head-swap worker…", "正在加载本地换头模型（常驻进程）…"))
+        let headSession = try HeadGenerationSession(reference: preparedReference, language: language)
+        return VideoHeadSwapSession(
+            engine: self,
+            reference: reference,
+            parser: parser,
+            headSession: headSession,
+            language: language,
+            temporalSmoothing: temporalSmoothing,
+            removeTargetEyewear: !referenceHasEyewear,
+            preset: preset
+        )
+    }
+
+    /// Neural LivePortrait-driven video head-swap session:
+    /// 1. Runs FLUX.2 head generation ONCE on the first clear face frame to produce an eyeglass-free,
+    ///    full-hair anchor head matching the video's exact lighting and clothing.
+    /// 2. Releases FLUX.2 unified memory and drives eyes, eyebrows, lips, and 3D head pose on every
+    ///    subsequent frame at 512x512 via LivePortrait ONNX (no 96px mouth blur, no 2D ghosting).
+    final class FastDrivenHeadSwapSession {
+        private let engine: CoreMLSwapEngine
+        private let reference: CGImage
+        private let preparedReference: CGImage
+        private let parser: MLModel
+        private let language: AppLanguage
+        private let removeTargetEyewear: Bool
+        private let preset: HeadSwapQualityPreset
+        private let phaseChanged: ((String) -> Void)?
+
+        private var driver: LivePortraitDriverSession?
+        private var isInitialized = false
+
+        fileprivate init(
+            engine: CoreMLSwapEngine,
+            reference: CGImage,
+            preparedReference: CGImage,
+            parser: MLModel,
+            language: AppLanguage,
+            removeTargetEyewear: Bool,
+            preset: HeadSwapQualityPreset,
+            phaseChanged: ((String) -> Void)?
+        ) {
+            self.engine = engine
+            self.reference = reference
+            self.preparedReference = preparedReference
+            self.parser = parser
+            self.language = language
+            self.removeTargetEyewear = removeTargetEyewear
+            self.preset = preset
+            self.phaseChanged = phaseChanged
+        }
+
+        func cancel() {
+            driver?.cancel()
+        }
+
+        func close() {
+            driver?.close()
+            driver = nil
+        }
+
+        private func buildAnchor(from firstFrame: CGImage, targetFace: DetectedFace, settings: PipelineConfig) throws -> CGImage {
+            // Verify LivePortrait ONNX models exist before spending time on FLUX.2 anchor generation.
+            _ = try LivePortraitDriverSession.resolveModelDirectory(language: language)
+
+            phaseChanged?(language.t(
+                "Generating anchor replacement head on 1st frame…",
+                "正在对首帧执行 FLUX.2 换头（仅需生成 1 次）…"
+            ))
+            // Use 6-step HD quality for the single anchor frame when removing eyeglasses.
+            let anchorPreset: HeadSwapQualityPreset = removeTargetEyewear ? .quality : preset
+            let generated = try HeadGeneration.render(
+                target: firstFrame,
+                reference: preparedReference,
+                language: language,
+                removeTargetEyewear: removeTargetEyewear,
+                preset: anchorPreset
+            )
+            guard let generatedFace = engine.detector.detectAllFaces(in: generated).first else {
+                throw NSError(domain: "FaceFusionMac.FastDrivenHead", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: language.t("No face detected in generated anchor head.", "首帧换头结果未检测到人脸。")
+                ])
+            }
+
+            let composited: CGImage
+            do {
+                engine.inferenceLock.lock()
+                defer { engine.inferenceLock.unlock() }
+                let background = CIImage(cgImage: firstFrame)
+                let bounds = background.extent
+                let generatedImage = CIImage(cgImage: generated)
+                let scale = CGAffineTransform(
+                    scaleX: bounds.width / generatedImage.extent.width,
+                    y: bounds.height / generatedImage.extent.height
+                )
+                guard let matte = engine.buildHeadCompositeMatte(
+                    target: firstFrame,
+                    targetFace: targetFace,
+                    generated: generated,
+                    generatedFace: generatedFace,
+                    parser: parser
+                ) else {
+                    throw NSError(domain: "FaceFusionMac.FastDrivenHead", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: language.t("Could not segment anchor replacement head.", "无法分割首帧替换头部。")
+                    ])
+                }
+                let blended = generatedImage.transformed(by: scale)
+                    .applyingFilter("CIBlendWithMask", parameters: [
+                        kCIInputBackgroundImageKey: background,
+                        kCIInputMaskImageKey: matte
+                    ])
+                guard let compImg = engine.ciContext.createCGImage(
+                    blended, from: bounds, format: .RGBA8,
+                    colorSpace: firstFrame.colorSpace ?? engine.srgbColorSpace
+                ) else {
+                    throw NSError(domain: "FaceFusionMac.FastDrivenHead", code: 3, userInfo: [
+                        NSLocalizedDescriptionKey: language.t("Could not rasterize anchor head.", "无法光栅化首帧换头结果。")
+                    ])
+                }
+                composited = compImg
+            }
+
+            let refined = (try? engine.swapPhotoFace(
+                in: composited, using: reference, language: language, settings: settings
+            )) ?? composited
+
+            // Free FLUX.2 worker memory before starting LivePortrait so unified memory stays low.
+            HeadGeneration.releaseSharedSession()
+
+            phaseChanged?(language.t(
+                "Initializing LivePortrait 3D neural driver…",
+                "首帧换头完成 · 正在启动 LivePortrait 3D 神经驱动…"
+            ))
+            let lp = try LivePortraitDriverSession(language: language)
+            try lp.setAnchor(sourceHead: refined, drivingAnchor: firstFrame, faceBox: targetFace.boundingBox)
+            self.driver = lp
+            self.isInitialized = true
+
+            phaseChanged?(language.t(
+                "LivePortrait driving active (512px neural expression & pose)…",
+                "LivePortrait 驱动运行中（512px 表情、口型与 3D 姿态驱动）…"
+            ))
+            return refined
+        }
+
+        func processFrame(_ target: CGImage, settings: PipelineConfig) throws -> CGImage {
+            if !isInitialized {
+                guard let targetFace = engine.detector.detectAllFaces(in: target).first else {
+                    return target
+                }
+                return try buildAnchor(from: target, targetFace: targetFace, settings: settings)
+            }
+            guard let driver else { return target }
+            return try driver.driveFrame(target)
+        }
+    }
+
+    func makeFastDrivenHeadSwapSession(
+        using reference: CGImage,
+        language: AppLanguage,
+        preset: HeadSwapQualityPreset = .balanced,
+        phaseChanged: ((String) -> Void)? = nil
+    ) throws -> FastDrivenHeadSwapSession {
+        func failure(_ english: String, _ chinese: String) -> NSError {
+            NSError(domain: "FaceFusionMac.FastDrivenHead", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: language.t(english, chinese)])
+        }
+        guard let sourceFace = detector.detectAllFaces(in: reference).first else {
+            throw failure("Use a clear reference portrait with one visible face.", "请选择一张清晰可见的人像作为参考图。")
+        }
+        try ensureAuxModelLoaded("FaceParser")
+        guard let parser = getAuxModel("FaceParser") else {
+            throw failure("The head segmentation model is unavailable.", "头部分割模型不可用。")
+        }
+
+        phaseChanged?(language.t("Isolating reference head…", "正在分割参考图头部…"))
+        let preparedReference: CGImage
+        let referenceHasEyewear: Bool
+        do {
+            inferenceLock.lock()
+            defer { inferenceLock.unlock() }
+            guard let matte = photoHeadMask(in: reference, face: sourceFace, parser: parser) else {
+                throw failure("Could not isolate the reference head.", "无法分割参考图的头部。")
+            }
+            let refEyeTransform = estimateSimilarityTransform(
+                from: sourceFace.fivePoints,
+                to: WarpTemplate.scaled(WarpTemplate.ffhq512, size: 512)
+            )
+            referenceHasEyewear = warpCGImage(reference, transform: refEyeTransform, outputSize: 512)
+                .flatMap { runFaceParserMask(on: $0, model: parser, outputSize: 512, blurRadius: 0, selection: .eyewear) }
+                .map { maskHasEyewear($0) } ?? false
+            let input = CIImage(cgImage: reference)
+            let neutral = CIImage(color: CIColor(red: 0.49, green: 0.49, blue: 0.49))
+                .cropped(to: input.extent)
+            let isolated = input.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: neutral, kCIInputMaskImageKey: matte
+            ])
+            guard let image = ciContext.createCGImage(isolated, from: input.extent) else {
+                throw failure("Could not prepare the reference head.", "无法准备参考图的头部。")
+            }
+            preparedReference = image
+        }
+
+        return FastDrivenHeadSwapSession(
+            engine: self,
+            reference: reference,
+            preparedReference: preparedReference,
+            parser: parser,
+            language: language,
+            removeTargetEyewear: !referenceHasEyewear,
+            preset: preset,
+            phaseChanged: phaseChanged
+        )
+    }
+
+    private func buildHeadCompositeMatte(
+        target: CGImage,
+        targetFace: DetectedFace,
+        generated: CGImage,
+        generatedFace: DetectedFace,
+        parser: MLModel
+    ) -> CIImage? {
+        let bounds = CGRect(x: 0, y: 0, width: target.width, height: target.height)
+        let scale = CGAffineTransform(
+            scaleX: bounds.width / CGFloat(max(1, generated.width)),
+            y: bounds.height / CGFloat(max(1, generated.height))
+        )
+        guard let oldHead = photoHeadMask(in: target, face: targetFace, parser: parser),
+              let newHead = photoHeadMask(in: generated, face: generatedFace, parser: parser) else {
+            return nil
+        }
+
+        let union = oldHead.applyingFilter("CIMaximumCompositing", parameters: [
+            kCIInputBackgroundImageKey: newHead.transformed(by: scale)
+        ]).cropped(to: bounds)
+        let feather = min(max(targetFace.boundingBox.width * 0.012, 1.5), 5)
+        let replacement = newHead.transformed(by: scale)
+            .applyingFilter("CIMorphologyMinimum", parameters: [kCIInputRadiusKey: feather / 2])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: feather])
+        let cleanupRadius = min(max(targetFace.boundingBox.width * 0.045, 2), 12)
+        let expandedOldHead = oldHead
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: cleanupRadius])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: cleanupRadius * 0.28])
+            .cropped(to: bounds)
+        let removalSupport = oldHead.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: expandedOldHead,
+            kCIInputMaskImageKey: newHead.transformed(by: scale)
+        ])
+        let removal = removalSupport.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 1.5, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: 1.5, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: 1.5, w: 0)
+        ]).applyingFilter("CIColorClamp")
+        return replacement.applyingFilter("CIMultiplyCompositing", parameters: [
+            kCIInputBackgroundImageKey: union
+        ]).applyingFilter("CIMaximumCompositing", parameters: [
+            kCIInputBackgroundImageKey: removal
+        ]).cropped(to: bounds)
+    }
+
+    private func photoHeadMask(in image: CGImage, face: DetectedFace, parser: MLModel) -> CIImage? {
+        func maskAt(scale: CGFloat, centerY: CGFloat) -> CIImage? {
+            let size = 512
+            let landmarks = WarpTemplate.ffhq512.map {
+                CGPoint(x: ($0.x - 0.5) * scale + 256, y: ($0.y - 0.60) * scale + centerY)
+            }
+            let matrix = estimateSimilarityTransform(from: face.fivePoints, to: landmarks)
+            guard let aligned = warpCGImage(image, transform: matrix, outputSize: size),
+                  let mask = runFaceParserMask(on: aligned, model: parser, outputSize: size, blurRadius: 1,
+                                               selection: .head, headSeed: face.fivePoints[2].applying(matrix))
+            else { return nil }
+            let cropFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(size))
+            let imageFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(image.height))
+            let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            return mask.transformed(by: cropFlip.concatenating(matrix.inverted()).concatenating(imageFlip))
+                .composited(over: CIImage(color: .black).cropped(to: bounds)).cropped(to: bounds)
+        }
+
+        // Standard scale (205) matches FaceParser's training distribution for rock-solid face/head segmentation;
+        // wider scale (150) extends coverage for long hair draping onto the shoulders.
+        let standard = maskAt(scale: 205, centerY: 175)
+        let wide = maskAt(scale: 150, centerY: 162)
+        switch (standard, wide) {
+        case let (s?, w?):
+            let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            return s.applyingFilter("CIMaximumCompositing", parameters: [
+                kCIInputBackgroundImageKey: w
+            ]).cropped(to: bounds)
+        case let (s?, nil):
+            return s
+        case let (nil, w?):
+            return w
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    func swapPhotoFace(in target: CGImage, using reference: CGImage, language: AppLanguage,
+                       settings: PipelineConfig? = nil) throws -> CGImage {
+        func failure(_ english: String, _ chinese: String) -> NSError {
+            NSError(domain: "FaceFusionMac.PhotoFaceSwap", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: language.t(english, chinese)])
+        }
+
+        guard let referenceFace = detector.detectAllFaces(in: reference).first,
+              let targetFace = detector.detectAllFaces(in: target).first,
+              referenceFace.contour.count == 17, targetFace.contour.count == 17 else {
+            throw failure("Use two photos with a clearly visible face outline.",
+                          "请使用两张脸部轮廓清晰可见的照片。")
+        }
+
+        var config = PipelineConfig(colorTransferEnabled: true)
+        if let settings {
+            config.colorTransferEnabled = settings.colorTransferEnabled
+        }
+        try ensurePipelineModelsLoaded(for: config)
+        try ensureAuxModelLoaded("FaceParser")
+        stateLock.lock()
+        let encoder = arcFaceModel
+        let swapper = swapModels[config.swapModel]
+        stateLock.unlock()
+        guard let encoder, let swapper, let parser = getAuxModel("FaceParser"),
+              let features = try arcFaceEmbedding(for: reference, points: referenceFace.fivePoints, model: encoder) else {
+            throw failure("Could not extract the reference face.", "无法提取参考人脸特征。")
+        }
+        let embedding = try Self.makeL2NormalizedArray(from: features)
+        let extent = CGRect(x: 0, y: 0, width: target.width, height: target.height)
+        let box = targetFace.boundingBox
+        let region = box.insetBy(dx: -box.width * 0.23, dy: -box.height * 0.23).integral.intersection(extent)
+        let size = 512
+        let transform = estimateSimilarityTransform(from: targetFace.fivePoints,
+            to: WarpTemplate.scaled(WarpTemplate.ffhq512, size: CGFloat(size)))
+
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+        let referenceTransform = estimateSimilarityTransform(from: referenceFace.fivePoints,
+            to: WarpTemplate.scaled(WarpTemplate.ffhq512, size: CGFloat(size)))
+        let includeEyewear = warpCGImage(reference, transform: referenceTransform, outputSize: size)
+            .flatMap { runFaceParserMask(on: $0, model: parser, outputSize: size,
+                                       blurRadius: 0, selection: .eyewear) }
+            .map { !maskHasEyewear($0) } ?? false
+        guard !region.isEmpty,
+              let crop = warpCGImage(target, transform: transform, outputSize: size),
+              let faceMask = runFaceParserMask(on: crop, model: parser, outputSize: size, blurRadius: 0,
+                selection: includeEyewear && settings?.useFaceParserMask != true ? .faceAndEyewear : .face),
+              let patch = renderFaceSwapCrop(from: target, face: targetFace, model: swapper,
+                                             embedding: embedding, config: config) else {
+            throw failure("Could not swap this face.", "这张照片中的人脸无法完成替换。")
+        }
+
+        // Feather inward in aligned face coordinates. The hard semantic mask
+        // still excludes hair, ears, and the neck after the blur.
+        let inset = 9 / max(settings?.maskScale ?? 1, 0.75)
+        let feather = 11 * (settings?.maskBlur ?? 0.28) / 0.28
+        let blend = settings?.swapBlend ?? 1
+        let softMask = faceMask.applyingFilter("CIMorphologyMinimum", parameters: [kCIInputRadiusKey: inset])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: feather])
+            .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: faceMask])
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: blend, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: blend, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: blend, w: 0)
+            ])
+        let cropFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(size))
+        let photoFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: extent.height)
+        let placement = cropFlip.concatenating(transform.inverted()).concatenating(photoFlip)
+        let renderRegion = CGRect(x: region.minX, y: extent.height - region.maxY,
+                                  width: region.width, height: region.height)
+        let black = CIImage(color: .black).cropped(to: renderRegion)
+        let patchImage = CIImage(cgImage: patch.result)
+        let patchFlip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: patchImage.extent.height)
+        let patchPlacement = patchFlip.concatenating(patch.transform.inverted()).concatenating(photoFlip)
+        // The photo pass uses a single semantic blend. Keep the replacement
+        // within the actual model crop without the extra oval fade on the cheek.
+        let support = CIImage(color: .white).cropped(to: patchImage.extent.insetBy(dx: 3, dy: 3))
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2])
+            .cropped(to: patchImage.extent)
+            .transformed(by: patchPlacement).composited(over: black)
+        let mask = softMask.transformed(by: placement).composited(over: black)
+            .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: support])
+        let placedPatch = patchImage.transformed(by: patchPlacement)
+        let softenedPatch = patchImage.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 4])
+            .cropped(to: patchImage.extent).transformed(by: patchPlacement)
+        guard let replacement = ciContext.createCGImage(placedPatch, from: renderRegion),
+              let softened = ciContext.createCGImage(softenedPatch, from: renderRegion),
+              let alpha = ciContext.createCGImage(mask, from: renderRegion),
+              let output = PhotoFaceContour.composite(
+                original: target, replacement: replacement, softened: softened, mask: alpha, region: region,
+                referenceContour: referenceFace.contour, targetContour: targetFace.contour
+              ) else {
+            throw failure("Could not render the face contour.", "无法渲染脸部轮廓。")
+        }
+        return output
+    }
+
     private func applyFaceSwap(
         to baseCG: CGImage,
         face: DetectedFace,
@@ -946,6 +1986,24 @@ final class CoreMLSwapEngine {
         embedding: MLMultiArray,
         config: PipelineConfig
     ) -> CGImage? {
+        guard let patch = renderFaceSwapCrop(from: baseCG, face: face, model: model,
+                                             embedding: embedding, config: config) else { return nil }
+        let size = patch.result.width
+        var maskCI = getOvalMask(size: size, scale: config.maskScale, blur: config.maskBlur, alpha: config.swapBlend)
+        if config.useFaceParserMask, let parserModel = getAuxModel("FaceParser"),
+           let regionMaskCI = runFaceParserMask(on: patch.source, model: parserModel, outputSize: size) {
+            maskCI = maskCI.applyingFilter("CIMultiplyCompositing", parameters: [
+                kCIInputBackgroundImageKey: regionMaskCI
+            ])
+        }
+        return compositeCropBack(swappedCG: patch.result, maskCI: maskCI, onto: baseCG,
+                                 transformM: patch.transform, cropSize: size)
+    }
+
+    private func renderFaceSwapCrop(
+        from baseCG: CGImage, face: DetectedFace, model: MLModel,
+        embedding: MLMultiArray, config: PipelineConfig
+    ) -> (source: CGImage, result: CGImage, transform: CGAffineTransform)? {
         let modelType = config.swapModel
         let size = modelType.inputSize
         let sizeF = CGFloat(size)
@@ -998,16 +2056,7 @@ final class CoreMLSwapEngine {
               )
         else { return nil }
 
-        // Build blending mask: feathered oval (+ optional BiSeNet FaceParser region mask)
-        var maskCI = getOvalMask(size: size, scale: config.maskScale, blur: config.maskBlur, alpha: config.swapBlend)
-        if config.useFaceParserMask, let parserModel = getAuxModel("FaceParser"),
-           let regionMaskCI = runFaceParserMask(on: cropCG, model: parserModel, outputSize: size) {
-            maskCI = maskCI.applyingFilter("CIMultiplyCompositing", parameters: [
-                kCIInputBackgroundImageKey: regionMaskCI
-            ])
-        }
-
-        return compositeCropBack(swappedCG: swappedCG, maskCI: maskCI, onto: baseCG, transformM: M, cropSize: size)
+        return (source: cropCG, result: swappedCG, transform: M)
     }
 
     // MARK: - Stage 2: Face Enhancer (GFPGAN 1.4 512x512)
@@ -1036,7 +2085,22 @@ final class CoreMLSwapEngine {
 
     // MARK: - Smart FaceParser Mask (BiSeNet ResNet34 512x512)
 
-    private func runFaceParserMask(on cropCG: CGImage, model: MLModel, outputSize: Int) -> CIImage? {
+    private enum FaceMaskSelection {
+        case face, faceAndEyewear, eyewear, head
+    }
+
+    private func maskHasEyewear(_ mask: CIImage) -> Bool {
+        let average = mask.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: mask.extent)])
+        var rgba = [Float](repeating: 0, count: 4)
+        ciContext.render(average, toBitmap: &rgba, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                         format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.linearSRGB))
+        return rgba[0] > 0.002
+    }
+
+    private func runFaceParserMask(
+        on cropCG: CGImage, model: MLModel, outputSize: Int,
+        blurRadius: Double = 4, selection: FaceMaskSelection = .face, headSeed: CGPoint? = nil
+    ) -> CIImage? {
         let pSize = 512
         guard let resized = resizeCGImage(cropCG, width: pSize, height: pSize) else { return nil }
         fillTargetInput(
@@ -1068,11 +2132,52 @@ final class CoreMLSwapEngine {
                     bestClass = c
                 }
             }
-            if (bestClass >= 1 && bestClass <= 5) || (bestClass >= 10 && bestClass <= 13) {
+            let skinAndFeatures = (1...5).contains(bestClass) || (10...13).contains(bestClass)
+            let eyewear = bestClass == 6
+            let selected: Bool
+            switch selection {
+            case .face: selected = skinAndFeatures
+            case .faceAndEyewear: selected = skinAndFeatures || eyewear
+            case .eyewear: selected = eyewear
+            case .head: selected = (1...13).contains(bestClass) || bestClass == 17 || bestClass == 18
+            }
+            if selected {
                 maskBytes[i] = 255
             }
         }
 
+        if let headSeed {
+            let x = Int(headSeed.x.rounded()), y = Int(headSeed.y.rounded())
+            guard (8..<(pSize - 8)).contains(x), (8..<(pSize - 8)).contains(y) else { return nil }
+            var seed: Int?
+            for row in (y - 8)...(y + 8) {
+                if let column = ((x - 8)...(x + 8)).first(where: { maskBytes[row * pSize + $0] != 0 }) {
+                    seed = row * pSize + column
+                    break
+                }
+            }
+            guard let seed else { return nil }
+            var pending = [seed]
+            var connected = [UInt8](repeating: 0, count: plane)
+            connected[seed] = 255
+            maskBytes[seed] = 0
+            var next = 0
+            while next < pending.count {
+                let index = pending[next]
+                next += 1
+                let x = index % pSize, y = index / pSize
+                for row in max(0, y - 1)...min(pSize - 1, y + 1) {
+                    for column in max(0, x - 1)...min(pSize - 1, x + 1) {
+                        let index = row * pSize + column
+                        guard maskBytes[index] != 0 else { continue }
+                        maskBytes[index] = 0
+                        connected[index] = 255
+                        pending.append(index)
+                    }
+                }
+            }
+            maskBytes = connected
+        }
         let colorSpace = CGColorSpaceCreateDeviceGray()
         guard let provider = CGDataProvider(data: Data(maskBytes) as CFData),
               let cgMask = CGImage(
@@ -1092,7 +2197,7 @@ final class CoreMLSwapEngine {
         let scale = CGFloat(outputSize) / CGFloat(pSize)
         let ci = CIImage(cgImage: cgMask)
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 4.0])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius])
             .cropped(to: CGRect(x: 0, y: 0, width: outputSize, height: outputSize))
         return ci
     }
