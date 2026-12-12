@@ -10,27 +10,27 @@
 
 ---
 
-## 📦 下载与小白安装指南（v1.0.9 Beta）
+## 📦 下载与小白安装指南（v1.0.10）
 
-[下载 v1.0.9 Beta（轻量版 DMG）](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.9-beta) · [下载稳定版](https://github.com/ChensirJ/FaceFusionMac/releases/latest)
+[下载 v1.0.10（轻量版 DMG）](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.10) · [查看全部 Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
 
-### 第一步：安装轻量版 DMG（开箱即可玩「换脸」，无需配环境）
+### 第一步：安装轻量版 DMG（开箱即可玩「图片/视频换脸」，无需配环境）
 
 > **系统要求**：macOS 14.0 或更新版本 + Apple Silicon（M1 / M2 / M3 / M4 / M5 芯片 Mac）。
 
-1. 前往 Releases 下载 `FaceFusionMac-v1.0.9-beta-macos-arm64.dmg`（可选：顺手下载同名 `.sha256` 文件放在同一文件夹，在终端运行 `shasum -a 256 -c FaceFusionMac-v1.0.9-beta-macos-arm64.dmg.sha256` 校验完整性）。
-2. 双击打开 DMG，把 **FaceFusionMac Beta** 拖进右侧的「应用程序（Applications）」文件夹，然后推出磁盘映像。（如果之前装过旧版，请先退出旧版再替换）
+1. 前往 Releases 下载 `FaceFusionMac-v1.0.10-macos-arm64.dmg`（可选：下载同名 `.sha256` 文件放在同一文件夹，在终端运行 `shasum -a 256 -c FaceFusionMac-v1.0.10-macos-arm64.dmg.sha256` 校验完整性）。
+2. 双击打开 DMG，把 **FaceFusionMac.app** 拖进右侧的「应用程序（Applications）」文件夹，然后推出磁盘映像。（如果之前装过旧版，请先退出旧版再替换）
 3. **首次打开若提示“无法验证开发者 / 已损坏”**（因开源应用采用本地临时签名、未购买 Apple 公证证书），只需在「终端」执行下面一行命令放行即可：
    ```bash
-   xattr -cr "/Applications/FaceFusionMac Beta.app"
+   xattr -cr "/Applications/FaceFusionMac.app"
    ```
    然后双击打开 App！
 4. **立刻上手「换脸」**：
    - 在左侧「参考人脸」拖入一张清晰的正面照片；
-   - 在右侧「图片工坊」拖入目标照片；
-   - 点击 **「换脸」**（本测试版默认内置 **HyperSwap 1A 256**），用 **「对比原图」** 查看效果，满意后点击 **「导出」**。
+   - 在右侧「图片工坊」或「视频工坊」拖入目标照片 / MP4 视频；
+   - 点击 **「换脸」** 或 **「开始处理并导出 MP4」**（默认内置 **HyperSwap 1A 256** + 512px `FaceParser` 语义遮罩 + 脸型轮廓自适应），正面特写建议开启 **GFPGAN 1.4 (512 高清修复)**。
 
-> **轻量版 DMG 已内置 9 个原生 CoreML 组件**：`ArcFace`、`FaceParser`、`HyperSwap 1A 256`、`GFPGAN 1.4`、`MODNet`、`RMBG 1.4`、`RealESRGAN 2×`、`Wav2Lip 96`、`NSFW Guard`。**只用「换脸」完全不需要配置任何 Python 环境！**
+> **轻量版 DMG 已内置 9 个原生 CoreML 组件**：`ArcFace`、`FaceParser`、`HyperSwap 1A 256`、`GFPGAN 1.4`、`MODNet`、`RMBG 1.4`、`RealESRGAN 2×`、`Wav2Lip 96`、`NSFW Guard`。**只用「图片换脸 / 视频换脸」完全不需要配置任何 Python 环境！**
 
 ---
 
@@ -38,36 +38,46 @@
 
 | 功能 | 替换范围 | 速度与门槛 | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| **✨ 换脸（Face Swap）** | 替换**五官 + 脸颊/下颌轮廓**（v1.0.9 新增轮廓自适应），保留原图发型、耳朵、衣服与背景 | **秒出 · 开箱即用**（轻量 DMG 直接支持） | 原图发型与脸型本身比较搭，追求高清快速 |
-| **🤯 换头（Head Swap）** | 替换**整颗头（五官 + 脸型 + 发型 + 发际线）**，只保留原图脖子以下身体、衣服、姿势与光线 | **稍慢 · 需配置本地环境**（约 6 GB） | 脸型差异大、长短发切换、想连发型一起换 |
+| **✨ 图片/视频换脸（Face Swap）** | 替换**五官 + 脸颊/下颌轮廓**（512px 语义遮罩 + 轮廓自适应），保留原图发型、耳朵、衣服与背景 | **极速 · 开箱即用**（轻量 DMG 直接支持） | 原图发型与脸型本身比较搭，追求高清快速 |
+| **🤯 图片换头（Photo Head Swap）** | 替换**整颗头（五官 + 脸型 + 披肩长发 + 发际线）**，参考图无眼镜时自动清除原图眼镜、镜腿与反光 | **约 15–30 秒/张**（共享常驻进程，支持 3 档画质/速度） | 脸型差异大、长短发切换、去眼镜整头替换 |
+| **🎬 视频换头（Video Head Swap）** | 支持 **LivePortrait 3D 神经驱动（首帧换头 + 512px 表情/口型/姿态驱动）** 与 **逐帧生成（短视频时序平滑）** | **LivePortrait ~2 秒/帧**，需配置本地 `HeadRuntime` | 口播视频彻底去眼镜、换长发，或短视频整头精修 |
 
 ---
 
-### 第二步（可选）：小白一步步配置轻量包的本地「换头」环境
+### 第二步（可选）：配置本地「换头 + LivePortrait 驱动」环境（`HeadRuntime`）
 
-如果你只用「换脸」，可以直接跳过本节。如果想在轻量版里开启 **「换头（FLUX.2 Klein 4B）」**，按下面 5 步照抄命令就能配好：
+如果你只用「图片/视频换脸」，可以直接跳过本节。如果想开启 **图片换头（FLUX.2 Klein 4B）** 与 **视频换头（LivePortrait 3D 神经驱动）**，按下面 4 步即可完成配置：
 
 #### 1. 安装 Python 3.12
-前往 [python.org](https://www.python.org/downloads/macos/) 下载并安装 **macOS 版 Python 3.12**（已测版本 `Python 3.12.10`）。安装完成后在终端确认：
+前往 [python.org](https://www.python.org/downloads/macos/) 下载并安装 **macOS 版 Python 3.12**（已测版本 `Python 3.12.10`），安装后在终端确认：
 ```bash
 python3.12 --version
 ```
 
-#### 2. 创建 `HeadRuntime` 目录并安装 `mflux`
-打开 macOS「终端」，逐行复制执行（建议把环境放在固定目录，比如 `~/FaceFusionHeadRuntime`）：
+#### 2. 创建 `~/FaceFusionHeadRuntime` 并安装依赖
+打开 macOS「终端」，逐行复制执行（**v1.0.10 会自动识别 `~/FaceFusionHeadRuntime`，无需再敲启动命令**）：
 ```bash
 mkdir -p ~/FaceFusionHeadRuntime
 cd ~/FaceFusionHeadRuntime
 
-# 创建虚拟环境并安装 mflux 0.24.0（自动包含 mlx）
+# 创建虚拟环境并安装 mflux 0.24.0 + LivePortrait ONNX 依赖
 python3.12 -m venv venv
-./venv/bin/pip install --upgrade pip
-./venv/bin/pip install "mflux==0.24.0"
+./venv/bin/python -m pip install --upgrade pip
+./venv/bin/python -m pip install "mflux==0.24.0" onnxruntime opencv-python-headless
 ```
 
-#### 3. 放入本地模型权重文件
-轻量包不会自动联网下载大模型，请将你准备好的 **FLUX.2 Klein 4B 4-bit** 权重文件夹和 **换头 LoRA 适配器** 放入 `~/FaceFusionHeadRuntime/`，确保最终目录结构与下面**完全一致**：
+#### 3. 放入本地模型权重（FLUX.2 + 可选 LivePortrait）
+将你准备好的 **FLUX.2 Klein 4B 4-bit** 权重文件夹和 **换头 LoRA** 放入 `~/FaceFusionHeadRuntime/`；如需使用视频换头的 **LivePortrait 驱动模式**，再将 4 个开源 LivePortrait ONNX 模型下载到 `live_portrait/` 子目录：
 
+```bash
+# 下载 LivePortrait 4 个 ONNX 驱动模型（约 340 MB）
+mkdir -p ~/FaceFusionHeadRuntime/live_portrait
+for f in live_portrait_feature_extractor.onnx live_portrait_motion_extractor.onnx live_portrait_generator.onnx live_portrait_stitcher.onnx; do
+  curl -fL "https://huggingface.co/facefusion/models-3.0.0/resolve/main/$f" -o ~/FaceFusionHeadRuntime/live_portrait/$f
+done
+```
+
+最终目录结构如下：
 ```text
 ~/FaceFusionHeadRuntime/
 ├── venv/
@@ -75,36 +85,30 @@ python3.12 -m venv venv
 │       ├── python                      # 必须可执行
 │       └── mflux-generate-flux2-edit   # pip 安装 mflux 后自动生成
 ├── klein-4b-4bit/                      # 本地 FLUX.2 Klein 4B 4-bit 模型目录（含权重分片与 config）
-└── head-swap.safetensors               # 换头 LoRA 权重文件
+├── head-swap.safetensors               # 换头 LoRA 权重文件
+└── live_portrait/                      # 视频换头 LivePortrait 3D 驱动模型（可选，强烈推荐）
+    ├── live_portrait_feature_extractor.onnx
+    ├── live_portrait_motion_extractor.onnx
+    ├── live_portrait_generator.onnx
+    └── live_portrait_stitcher.onnx
 ```
 
-#### 4. 一键自检环境是否完整
-在终端运行下面这段检查命令，如果输出 `✅ 环境检查通过` 就说明万事俱备：
+#### 4. 一键自检并直接在 App 中使用
 ```bash
 RT="$HOME/FaceFusionHeadRuntime"
 test -x "$RT/venv/bin/python" && \
 test -f "$RT/venv/bin/mflux-generate-flux2-edit" && \
 test -d "$RT/klein-4b-4bit" && \
 test -f "$RT/head-swap.safetensors" && \
-"$RT/venv/bin/python" -c "import mlx.core, mflux; print('✅ 环境检查通过, mlx =', mlx.core.__version__)" \
+"$RT/venv/bin/python" -c "import mlx.core, mflux, onnxruntime, cv2; print('✅ 环境检查通过, mlx =', mlx.core.__version__)" \
 || echo "❌ 缺少文件，请对照上面的目录结构核对"
 ```
-
-#### 5. 启动 App 使用「换头」
-先退出正在运行的 App，再在终端运行以下命令启动（注意把路径里的 `$HOME` 保持原样即可自动展开为绝对路径）：
-```bash
-FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
-  "/Applications/FaceFusionMac Beta.app/Contents/MacOS/FaceFusionMac"
-```
-> **小技巧（以后双击图标也能直接用换头）**：如果你不想每次都在终端启动，可以执行下面这行命令把路径永久写进 App 配置：
-> ```bash
-> defaults write "/Applications/FaceFusionMac Beta.app/Contents/Info.plist" FaceFusionHeadRuntime "$HOME/FaceFusionHeadRuntime"
-> ```
+配置完成后直接双击打开 `FaceFusionMac.app` 即可自动识别 `~/FaceFusionHeadRuntime`；如果你的环境放在其他路径，也可以直接在「视频工坊 → 视频换头」栏点击 **「选择换头环境…」** 指定目录（偏好设置自动持久化，升级版本不丢失）。
 
 **常见问题排查：**
-- **提示「本地换头运行环境不完整」**：检查第 3 步里的 4 个路径名称是否完全一致（大小写敏感），以及 `venv/bin/python` 是否有可执行权限。
-- **加载后生成失败**：运行第 4 步自检命令，确认 `mlx.core` 和 `mflux` 能正常导入，且 `klein-4b-4bit/` 内的模型分片未损坏。
-- **已知限制**：「换头」需要本地跑多轮扩散生成，速度比「换脸」慢；v1.0.9 Beta 已大幅减少耳侧与下颌残边，但复杂长发与发际线处仍可能有轻微痕迹。
+- **提示「未配置本地换头环境」**：把目录放到 `~/FaceFusionHeadRuntime`，或在界面点「选择换头环境…」选中你的目录。
+- **提示「未找到 LivePortrait 驱动模型」**：执行第 3 步的 `curl` 命令下载 4 个 ONNX 文件到 `live_portrait/` 子目录。
+- **视频换头速度建议**：正面口播/中长视频推荐使用默认的 **「LivePortrait 驱动 (首帧换头)」**（仅首帧运行 1 次 FLUX.2，后续由 512px LivePortrait 驱动表情、眨眼、口型和 3D 姿态）；大角度转头的 3–10 秒短视频可切换为 **「逐帧生成 (短视频精修)」**（含 Prompt 缓存与运动门控时序平滑）。
 
 ---
 
@@ -116,17 +120,23 @@ FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
 
 ---
 
-## ✨ 核心特性
+## ✨ 核心特性（v1.0.10）
 
 - **🖼️ 图片工坊（Photo Studio）**
   - 多参考人脸自动融合（Multi-Source ArcFace 512 维特征均值融合）
-  - v1.0.9 新增面部轮廓自适应迁移（`PhotoFaceContour`），自然融合脸颊与下颌线
-  - 支持可选本地 **FLUX.2 Klein 4B 换头**，连发型与脸型轮廓整颗替换
-  - 自动 EXIF 方向矫正（完美支持 iPhone 竖拍照片）
-  - 可串联：**GFPGAN 1.4 高清人脸修复**、**MODNet / RMBG 1.4 抠图换背景**、**RealESRGAN 2× 超分**
+  - 512px `FaceParser` 语义遮罩 + 面部轮廓自适应迁移（`PhotoFaceContour`），自然融合脸颊与下颌线
+  - 本地 **FLUX.2 Klein 4B 换头**：
+    - 共享常驻 Worker（连续换头免去 ~11 秒模型冷启动）+ Qwen3 Prompt 编码缓存 + 低优先级调度与 MLX 缓存上限防卡顿
+    - 3 档速度/画质预设：**极速 (448px · 4步)** / **均衡 (512px · 4步)** / **高清 (608px · 6步)**
+    - 参考图无眼镜时自动清除目标图眼镜、镜腿与镜片反光；双尺度头部分割遮罩完整保留披肩长发
+  - 自动 EXIF 方向矫正；可串联 **GFPGAN 1.4 高清修复**、**MODNet / RMBG 1.4 抠图换背景**、**RealESRGAN 2× 超分**
 
 - **🎬 视频工坊（Video Studio）**
-  - 3 帧有界异步流水线（CoreML ANE 推理与 VideoToolbox H.264/HEVC 硬件编码并行）
+  - **高清视频换脸**：升级为与图片工坊同级的 512px `FaceParser` 语义遮罩 + 脸型轮廓自适应 + 关键点防抖管线
+  - **视频换头（v1.0.10 新增）**：
+    - **LivePortrait 3D 神经驱动模式**：首帧 FLUX.2 去眼镜换头 + 512px LivePortrait 驱动眨眼、露齿说话与 3D 姿态，高清自然、零扩散闪烁
+    - **逐帧扩散生成模式**：常驻 FLUX.2 Worker + Prompt 编码缓存 + 运动门控双层时序平滑
+  - 3 帧有界异步流水线（CoreML ANE 推理与 VideoToolbox H.264/HEVC 硬件编码并行），内置逐帧 `autoreleasepool` 与周期纹理缓存回收，万帧长视频内存平稳不闪退
   - 自动矫正手机竖屏旋转视频；内置原生 CoreML **Wav2Lip 96** 口型同步（支持外部音轨混流与 AAC 自动转码）
 
 - **🛡️ 内置本地离线 NSFW 安全防护**
@@ -141,7 +151,7 @@ FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
 git clone https://github.com/ChensirJ/FaceFusionMac.git
 cd FaceFusionMac
 swift build -c release
-bash scripts/bundle_app.sh
+bash scripts/bundle_app.sh --with-models
 open FaceFusionMac.app
 ```
 

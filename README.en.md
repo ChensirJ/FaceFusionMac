@@ -10,30 +10,30 @@
 
 ---
 
-## 📦 Download & Beginner Setup Guide (v1.0.9 Beta)
+## 📦 Download & Beginner Setup Guide (v1.0.10)
 
-[Download v1.0.9 Beta (Lightweight DMG)](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.9-beta) · [Download Stable Release](https://github.com/ChensirJ/FaceFusionMac/releases/latest)
+[Download v1.0.10 (Lightweight DMG)](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.10) · [All Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
 
-### Step 1: Install the Lightweight DMG (Ready for Face Swap out of the box)
+### Step 1: Install the Lightweight DMG (Ready for Photo & Video Face Swap out of the box)
 
 > **Requirements**: macOS 14.0+ on an Apple Silicon Mac (M1 / M2 / M3 / M4 / M5).
 
-1. Download `FaceFusionMac-v1.0.9-beta-macos-arm64.dmg` from Releases. *(Optional)* Place the matching `.sha256` file in the same folder and verify integrity:
+1. Download `FaceFusionMac-v1.0.10-macos-arm64.dmg` from Releases. *(Optional)* Place the matching `.sha256` file in the same folder and verify integrity:
    ```bash
-   shasum -a 256 -c FaceFusionMac-v1.0.9-beta-macos-arm64.dmg.sha256
+   shasum -a 256 -c FaceFusionMac-v1.0.10-macos-arm64.dmg.sha256
    ```
-2. Double-click the DMG, drag **FaceFusionMac Beta** into **Applications**, and eject the disk image. *(Quit any older running version before replacing it.)*
+2. Double-click the DMG, drag **FaceFusionMac.app** into **Applications**, and eject the disk image. *(Quit any older running version before replacing it.)*
 3. **If macOS says the app is "damaged" or from an "unidentified developer"** (because the open-source build uses ad-hoc signing without paid Apple notarization), run this single command in Terminal:
    ```bash
-   xattr -cr "/Applications/FaceFusionMac Beta.app"
+   xattr -cr "/Applications/FaceFusionMac.app"
    ```
    Then open the app normally.
 4. **Start swapping immediately**:
    - Drop one or more clear reference portraits into **Reference Faces** on the left;
-   - Drop a target photo into **Photo Studio** on the right;
-   - Click **Face Swap** (bundled with **HyperSwap 1A 256**), toggle **Compare Original** to inspect, and click **Export**.
+   - Drop a target photo into **Photo Studio** or an MP4/MOV file into **Video Studio**;
+   - Click **Swap Face** or **Process & Export MP4** (bundled with **HyperSwap 1A 256** + 512px `FaceParser` semantic masking + adaptive face contour blending). For close-up videos, enabling **GFPGAN 1.4 (512 HD Restore)** is strongly recommended.
 
-> **Included in the lightweight DMG (9 native CoreML components)**: `ArcFace`, `FaceParser`, `HyperSwap 1A 256`, `GFPGAN 1.4`, `MODNet`, `RMBG 1.4`, `RealESRGAN 2×`, `Wav2Lip 96`, and `NSFW Guard`. **No Python setup is required for Face Swap.**
+> **Included in the lightweight DMG (9 native CoreML components)**: `ArcFace`, `FaceParser`, `HyperSwap 1A 256`, `GFPGAN 1.4`, `MODNet`, `RMBG 1.4`, `RealESRGAN 2×`, `Wav2Lip 96`, and `NSFW Guard`. **No Python setup is required for Photo or Video Face Swap.**
 
 ---
 
@@ -41,14 +41,15 @@
 
 | Mode | What Gets Replaced | Speed & Setup | Best For |
 | :--- | :--- | :--- | :--- |
-| **✨ Face Swap** | Replaces **facial features + cheek/jaw contour** (v1.0.9 adaptive contour blending), keeping original hair, ears, clothes & background | **Instant · Out of the box** (included in lightweight DMG) | Fast, sharp results when hair & face shape already match well |
-| **🤯 Head Swap** | Transfers the **entire head (features + face shape + hair + hairline)** while keeping original body, clothes, pose & lighting | **Slower · Optional local runtime** (~6 GB) | Different face shapes, changing hairstyles, or full-head transfer |
+| **✨ Photo / Video Face Swap** | Replaces **facial features + cheek/jaw contour** (512px semantic mask + contour adaptation), keeping original hair, ears, clothes & background | **Fast · Out of the box** (included in lightweight DMG) | Sharp, fast results when hair & face shape already match well |
+| **🤯 Photo Head Swap** | Transfers the **entire head (features + face shape + long hair + hairline)**; automatically erases target eyeglasses & reflections when the reference has no glasses | **~15–30 s / photo** (shared persistent worker, 3 speed/quality presets) | Different face shapes, changing hairstyles, or removing glasses |
+| **🎬 Video Head Swap** | Supports **LivePortrait 3D Neural Driving (1st-frame head swap + 512px expression/lip/pose driver)** and **Per-Frame FLUX.2 (with temporal smoothing)** | **LivePortrait ~2 s / frame**; requires optional local `HeadRuntime` | Talking-head videos needing eyeglass removal & full hairstyle transfer |
 
 ---
 
-### Step 2 (Optional): Step-by-Step Local Head Swap (`HeadRuntime`) Setup
+### Step 2 (Optional): Local Head Swap + LivePortrait Driver (`HeadRuntime`) Setup
 
-Skip this section if you only need Face Swap. To enable local **Head Swap (FLUX.2 Klein 4B)** with the lightweight DMG, follow these 5 beginner-friendly steps:
+Skip this section if you only need Face Swap. To enable local **Photo Head Swap (FLUX.2 Klein 4B)** and **Video Head Swap (LivePortrait 3D Neural Driver)**, follow these 4 steps:
 
 #### 1. Install Python 3.12
 Download and install **Python 3.12 for macOS** from [python.org](https://www.python.org/downloads/macos/) (tested on `Python 3.12.10`), then verify in Terminal:
@@ -56,21 +57,30 @@ Download and install **Python 3.12 for macOS** from [python.org](https://www.pyt
 python3.12 --version
 ```
 
-#### 2. Create `HeadRuntime` and install `mflux`
-Run these commands in Terminal (using a persistent folder such as `~/FaceFusionHeadRuntime`):
+#### 2. Create `~/FaceFusionHeadRuntime` and install dependencies
+Run these commands in Terminal (**v1.0.10 auto-detects `~/FaceFusionHeadRuntime` automatically — no Terminal launch needed**):
 ```bash
 mkdir -p ~/FaceFusionHeadRuntime
 cd ~/FaceFusionHeadRuntime
 
-# Create a virtual environment and install mflux 0.24.0 (includes mlx)
+# Create a virtual environment and install mflux 0.24.0 + LivePortrait ONNX dependencies
 python3.12 -m venv venv
-./venv/bin/pip install --upgrade pip
-./venv/bin/pip install "mflux==0.24.0"
+./venv/bin/python -m pip install --upgrade pip
+./venv/bin/python -m pip install "mflux==0.24.0" onnxruntime opencv-python-headless
 ```
 
-#### 3. Place the local model weights
-The lightweight DMG does not bundle or auto-download large diffusion weights. Place your compatible local **FLUX.2 Klein 4B 4-bit** model directory and **head-swap LoRA adapter** inside `~/FaceFusionHeadRuntime/` so the layout matches **exactly**:
+#### 3. Place the local model weights (FLUX.2 + optional LivePortrait)
+Place your local **FLUX.2 Klein 4B 4-bit** model directory and **head-swap LoRA** inside `~/FaceFusionHeadRuntime/`. To enable **LivePortrait 3D Driving** for Video Head Swap, also download the 4 open-source LivePortrait ONNX models into `live_portrait/`:
 
+```bash
+# Download the 4 LivePortrait ONNX driver models (~340 MB)
+mkdir -p ~/FaceFusionHeadRuntime/live_portrait
+for f in live_portrait_feature_extractor.onnx live_portrait_motion_extractor.onnx live_portrait_generator.onnx live_portrait_stitcher.onnx; do
+  curl -fL "https://huggingface.co/facefusion/models-3.0.0/resolve/main/$f" -o ~/FaceFusionHeadRuntime/live_portrait/$f
+done
+```
+
+Ensure the directory layout matches:
 ```text
 ~/FaceFusionHeadRuntime/
 ├── venv/
@@ -78,36 +88,30 @@ The lightweight DMG does not bundle or auto-download large diffusion weights. Pl
 │       ├── python                      # Must be executable
 │       └── mflux-generate-flux2-edit   # Installed automatically with mflux
 ├── klein-4b-4bit/                      # Local FLUX.2 Klein 4B 4-bit weights directory
-└── head-swap.safetensors               # Head-swap LoRA adapter file
+├── head-swap.safetensors               # Head-swap LoRA adapter file
+└── live_portrait/                      # LivePortrait 3D driver models (recommended for video)
+    ├── live_portrait_feature_extractor.onnx
+    ├── live_portrait_motion_extractor.onnx
+    ├── live_portrait_generator.onnx
+    └── live_portrait_stitcher.onnx
 ```
 
-#### 4. Verify your setup with one command
-Run this check in Terminal — if it prints `OK`, your runtime is ready:
+#### 4. Verify and launch directly
 ```bash
 RT="$HOME/FaceFusionHeadRuntime"
 test -x "$RT/venv/bin/python" && \
 test -f "$RT/venv/bin/mflux-generate-flux2-edit" && \
 test -d "$RT/klein-4b-4bit" && \
 test -f "$RT/head-swap.safetensors" && \
-"$RT/venv/bin/python" -c "import mlx.core, mflux; print('OK, mlx =', mlx.core.__version__)" \
+"$RT/venv/bin/python" -c "import mlx.core, mflux, onnxruntime, cv2; print('OK, mlx =', mlx.core.__version__)" \
 || echo "Missing required files — please check the directory structure above."
 ```
-
-#### 5. Launch the app with Head Swap enabled
-Quit the app first, then launch it from Terminal with the runtime path:
-```bash
-FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
-  "/Applications/FaceFusionMac Beta.app/Contents/MacOS/FaceFusionMac"
-```
-> **Tip (enable double-click launch)**: To avoid using Terminal every time, write the path into the app's `Info.plist` once:
-> ```bash
-> defaults write "/Applications/FaceFusionMac Beta.app/Contents/Info.plist" FaceFusionHeadRuntime "$HOME/FaceFusionHeadRuntime"
-> ```
+Simply double-click `FaceFusionMac.app` — it automatically detects `~/FaceFusionHeadRuntime`. If your runtime lives elsewhere, click **Select HeadRuntime…** directly in the Video Head Swap bar (saved persistently in user defaults across app updates).
 
 **Troubleshooting:**
-- **"The local head-generation runtime is incomplete"**: Double-check the exact 4 paths in Step 3 (case-sensitive) and ensure `venv/bin/python` is executable.
-- **Generation fails after loading**: Run the Step 4 check to confirm `mlx.core` and `mflux` import cleanly and all shards inside `klein-4b-4bit/` are intact.
-- **Known limitations**: Head Swap runs multi-step local diffusion and is slower than Face Swap. v1.0.9 Beta reduces ear-side and jawline artifacts, though complex long hair and hairlines may still show minor seams.
+- **"HeadRuntime not configured"**: Place the folder at `~/FaceFusionHeadRuntime` or select it via **Select HeadRuntime…** inside the app.
+- **"LivePortrait ONNX models not found"**: Run the `curl` command in Step 3 to place all 4 ONNX models in `live_portrait/`.
+- **Choosing a Video Head Swap mode**: Use **LivePortrait Driven (1st Frame)** (default) for talking-head or longer videos — FLUX.2 runs once on the first frame, and LivePortrait drives natural 512px expressions, blinking, lip motion, and 3D head pose with zero diffusion flicker. Use **Per-Frame FLUX.2** for short 3–10 s clips with large head turns.
 
 ---
 
@@ -119,17 +123,23 @@ FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
 
 ---
 
-## ✨ Features
+## ✨ Features (v1.0.10)
 
 - **🖼️ Photo Studio**
   - Multi-source reference face blending (averaged 512-dim ArcFace embeddings)
-  - v1.0.9 adaptive facial contour transfer (`PhotoFaceContour`) for natural cheek & jawline blending
-  - Optional local **FLUX.2 Klein 4B Head Swap** for full-head & hairstyle transfer
-  - Automatic EXIF orientation handling (iPhone portrait photos)
-  - Composable processors: **GFPGAN 1.4 Face Enhancer**, **MODNet / RMBG 1.4 Background Remover**, **RealESRGAN 2× Super-Resolution**
+  - 512px `FaceParser` semantic masking + adaptive facial contour transfer (`PhotoFaceContour`)
+  - Local **FLUX.2 Klein 4B Head Swap**:
+    - Shared persistent worker (skips ~11 s cold-start reload across runs) + cached Qwen3 prompt embeddings + utility-QoS scheduling and capped MLX cache to keep macOS responsive
+    - 3 speed/quality presets: **Fast (448px · 4s)** / **Balanced (512px · 4s)** / **HD (608px · 6s)**
+    - Automatic eyewear/frame/reflection erasure when the reference portrait has no glasses + dual-scale head mask that preserves long hair draping over shoulders
+  - Automatic EXIF orientation handling; composable **GFPGAN 1.4**, **MODNet / RMBG 1.4**, and **RealESRGAN 2×**
 
 - **🎬 Video Studio**
-  - Bounded 3-frame async Producer–Consumer pipeline overlapping CoreML ANE inference with VideoToolbox H.264/HEVC hardware encoding
+  - **High-Quality Video Face Swap**: Upgraded to match Photo Studio fidelity with 512px `FaceParser` semantic masking, adaptive face contour blending, and smoothed landmarks
+  - **Video Head Swap (New in v1.0.10)**:
+    - **LivePortrait 3D Neural Driver**: Single-frame FLUX.2 eyeglass-free head swap + 512px LivePortrait neural animation for natural speech, blinking, and 3D head pose
+    - **Per-Frame FLUX.2 Diffusion**: Persistent worker + cached prompt embeddings + motion-gated temporal smoothing
+  - Bounded 3-frame async Producer–Consumer pipeline overlapping CoreML ANE inference with VideoToolbox H.264/HEVC encoding, hardened with per-frame `autoreleasepool` and periodic texture cache cleanup for stable 10,000+ frame exports
   - Proper handling of rotated vertical mobile videos & native CoreML **Wav2Lip 96** lip-sync with external audio muxing + AAC fallback
 
 - **🛡️ Built-in Offline NSFW Guard**
@@ -144,7 +154,7 @@ FACEFUSION_HEAD_RUNTIME="$HOME/FaceFusionHeadRuntime" \
 git clone https://github.com/ChensirJ/FaceFusionMac.git
 cd FaceFusionMac
 swift build -c release
-bash scripts/bundle_app.sh
+bash scripts/bundle_app.sh --with-models
 open FaceFusionMac.app
 ```
 
