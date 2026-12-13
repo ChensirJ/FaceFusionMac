@@ -109,7 +109,8 @@ final class CameraController: NSObject, ObservableObject {
     private let sessionQueue = DispatchQueue(label: "com.facefusionmac.session", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "com.facefusionmac.camera", qos: .userInteractive)
     private let modelLoadQueue = DispatchQueue(label: "com.facefusionmac.modelload", qos: .userInitiated)
-    private let mediaQueue = DispatchQueue(label: "com.facefusionmac.media", qos: .userInitiated)
+    private let photoQueue = DispatchQueue(label: "com.facefusionmac.photo", qos: .userInitiated)
+    private let videoStudioQueue = DispatchQueue(label: "com.facefusionmac.videostudio", qos: .userInitiated)
 
     private var isProcessingFrame = false
     private let processingLock = NSLock()
@@ -466,7 +467,7 @@ final class CameraController: NSObject, ObservableObject {
         statusText = replaceHead ? language.t("Replacing the head locally…", "正在本地换头（常驻加速）…")
             : language.t("Swapping face…", "正在换脸…")
 
-        mediaQueue.async { [weak self] in
+        photoQueue.async { [weak self] in
             guard let self else { return }
             do {
                 let start = CFAbsoluteTimeGetCurrent()
@@ -671,7 +672,7 @@ final class CameraController: NSObject, ObservableObject {
             statusText = "正在异步流水线处理视频（\(snapCodec == .hevc ? "HEVC" : "H.264") 硬件编码 + 保留原音轨）..."
         }
 
-        mediaQueue.async { [weak self] in
+        videoStudioQueue.async { [weak self] in
             guard let self else { return }
             do {
                 try self.mediaProcessor.processVideo(

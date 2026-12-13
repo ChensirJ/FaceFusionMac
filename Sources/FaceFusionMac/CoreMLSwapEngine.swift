@@ -1709,8 +1709,9 @@ final class CoreMLSwapEngine {
                 in: composited, using: reference, language: language, settings: settings
             )) ?? composited
 
-            // Free FLUX.2 worker memory before starting LivePortrait so unified memory stays low.
-            HeadGeneration.releaseSharedSession()
+            // Free FLUX.2 worker memory if idle before starting LivePortrait so unified memory stays low
+            // without interrupting a concurrent Photo Studio head-swap request.
+            HeadGeneration.releaseSharedSessionIfIdle()
 
             phaseChanged?(language.t(
                 "Initializing LivePortrait 3D neural driver…",

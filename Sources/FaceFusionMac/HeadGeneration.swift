@@ -36,7 +36,9 @@ enum HeadGeneration {
     static let userDefaultsKey = "FaceFusionHeadRuntime"
 
     private static let sharedLock = NSLock()
+    private static let sharedRenderLock = NSLock()
     private static var sharedSession: HeadGenerationSession?
+    private static var sharedActiveCalls = 0
     private static var sharedIdleWorkItem: DispatchWorkItem?
     private static let sharedIdleTimeoutSec: TimeInterval = 300
 
@@ -59,11 +61,26 @@ enum HeadGeneration {
         existing?.close()
     }
 
+    /// Releases the shared FLUX.2 worker only when no photo or video head-swap call is actively using it.
+    static func releaseSharedSessionIfIdle() {
+        sharedLock.lock()
+        guard sharedActiveCalls == 0 else {
+            sharedLock.unlock()
+            return
+        }
+        sharedIdleWorkItem?.cancel()
+        sharedIdleWorkItem = nil
+        let existing = sharedSession
+        sharedSession = nil
+        sharedLock.unlock()
+        existing?.close()
+    }
+
     private static func scheduleSharedIdleCleanup() {
         sharedLock.lock()
         sharedIdleWorkItem?.cancel()
         let item = DispatchWorkItem {
-            releaseSharedSession()
+            releaseSharedSessionIfIdle()
         }
         sharedIdleWorkItem = item
         sharedLock.unlock()
@@ -159,6 +176,7 @@ enum HeadGeneration {
 
     /// Reuses a shared persistent FLUX.2 worker across Photo Studio & anchor-frame renders
     /// so repeated head swaps skip the ~11s model load & LoRA bake overhead.
+    /// Serializes reference update + frame render atomically so parallel Photo/Video calls never clobber each other.
     static func render(
         target: CGImage,
         reference: CGImage,
@@ -166,6 +184,20 @@ enum HeadGeneration {
         removeTargetEyewear: Bool = true,
         preset: HeadSwapQualityPreset = .balanced
     ) throws -> CGImage {
+        sharedLock.lock()
+        sharedActiveCalls += 1
+        sharedIdleWorkItem?.cancel()
+        sharedLock.unlock()
+        defer {
+            sharedLock.lock()
+            sharedActiveCalls = max(0, sharedActiveCalls - 1)
+            sharedLock.unlock()
+            scheduleSharedIdleCleanup()
+        }
+
+        sharedRenderLock.lock()
+        defer { sharedRenderLock.unlock() }
+
         let session: HeadGenerationSession
         sharedLock.lock()
         if let existing = sharedSession, existing.isAlive {
@@ -182,7 +214,6 @@ enum HeadGeneration {
             sharedLock.unlock()
         }
 
-        defer { scheduleSharedIdleCleanup() }
         try session.updateReference(reference)
         let steps = (removeTargetEyewear && preset == .quality) ? 6 : preset.steps
         do {
@@ -195,7 +226,11 @@ enum HeadGeneration {
             )
         } catch {
             // If the shared worker died unexpectedly, recycle it cleanly for next attempt.
-            releaseSharedSession()
+            sharedLock.lock()
+            let dead = sharedSession
+            sharedSession = nil
+            sharedLock.unlock()
+            dead?.close()
             throw error
         }
     }
