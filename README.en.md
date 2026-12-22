@@ -10,17 +10,17 @@
 
 ---
 
-## 📦 Download & Beginner Setup Guide (v1.0.10)
+## 📦 Download & Beginner Setup Guide (v1.0.11)
 
-[Download v1.0.10 (Lightweight DMG)](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.10) · [All Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
+[Download v1.0.11 (Lightweight DMG)](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.11) · [All Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
 
 ### Step 1: Install the Lightweight DMG (Ready for Photo & Video Face Swap out of the box)
 
 > **Requirements**: macOS 14.0+ on an Apple Silicon Mac (M1 / M2 / M3 / M4 / M5).
 
-1. Download `FaceFusionMac-v1.0.10-macos-arm64.dmg` from Releases. *(Optional)* Place the matching `.sha256` file in the same folder and verify integrity:
+1. Download `FaceFusionMac-v1.0.11-macos-arm64.dmg` from Releases. *(Optional)* Place the matching `.sha256` file in the same folder and verify integrity:
    ```bash
-   shasum -a 256 -c FaceFusionMac-v1.0.10-macos-arm64.dmg.sha256
+   shasum -a 256 -c FaceFusionMac-v1.0.11-macos-arm64.dmg.sha256
    ```
 2. Double-click the DMG, drag **FaceFusionMac.app** into **Applications**, and eject the disk image. *(Quit any older running version before replacing it.)*
 3. **If macOS says the app is "damaged" or from an "unidentified developer"** (because the open-source build uses ad-hoc signing without paid Apple notarization), run this single command in Terminal:

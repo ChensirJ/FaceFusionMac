@@ -42,8 +42,19 @@ final class CameraController: NSObject, ObservableObject {
     @Published var validSourceFaceCount: Int = 0
     @Published var isSourceDropTargeted: Bool = false
 
-    // MARK: - Unified Pipeline Config
+    // MARK: - Unified Pipeline Config & Scenario Presets
     @Published var config = PipelineConfig()
+    @Published var presets: [ScenarioPreset] = []
+    @Published var selectedPresetId: String = "builtin.standard"
+    @Published var showSavePresetSheet: Bool = false
+    @Published var newPresetName: String = ""
+    @Published var newPresetNote: String = ""
+    @Published var expandMasker: Bool = false
+    @Published var expandSelector: Bool = false
+    @Published var expandOutput: Bool = false
+    @Published var targetReferenceImage: NSImage?
+    @Published var hasValidTargetReferenceFace: Bool = false
+    private let presetManager = PresetManager()
     private(set) var availableSwapModels: [SwapModelType] = []
 
     private var modelReadyText: String {
@@ -80,6 +91,7 @@ final class CameraController: NSObject, ObservableObject {
     @Published var headRuntimePath: String? = HeadGeneration.detectRuntimePath()
     @Published var videoPreviewFrame: CGImage?
     @Published var videoInfoText: String = ""
+    @Published var videoDurationSec: Double = 0
     @Published var videoProgress: Double = 0
     @Published var videoFrameText: String = ""
     @Published var isProcessingVideo: Bool = false
@@ -133,7 +145,159 @@ final class CameraController: NSObject, ObservableObject {
             config.swapModel = first
             configFlag.swapModel = first
         }
+        presets = PresetManager.builtInPresets + presetManager.loadUserPresets()
         loadInitialModelsAsync()
+    }
+
+    // MARK: - Scenario Presets Management
+
+    var selectedPreset: ScenarioPreset? {
+        presets.first { $0.id == selectedPresetId }
+    }
+
+    private func currentFullConfigSnapshot() -> PipelineConfig {
+        var snap = config
+        snap.videoCodec = videoCodec
+        snap.videoProcessingMode = videoProcessingMode
+        snap.videoHeadSwapEngineMode = videoHeadSwapEngineMode
+        snap.headSwapQualityPreset = headSwapQualityPreset
+        snap.videoHeadTemporalSmoothingEnabled = videoHeadTemporalSmoothingEnabled
+        snap.videoHeadTemporalSmoothing = videoHeadTemporalSmoothing
+        return snap
+    }
+
+    func applyPreset(_ preset: ScenarioPreset) {
+        var next = preset.config
+        if !availableSwapModels.isEmpty && !availableSwapModels.contains(next.swapModel) {
+            next.swapModel = availableSwapModels[0]
+        }
+        selectedPresetId = preset.id
+        videoCodec = next.videoCodec
+        videoProcessingMode = next.videoProcessingMode
+        videoHeadSwapEngineMode = next.videoHeadSwapEngineMode
+        headSwapQualityPreset = next.headSwapQualityPreset
+        videoHeadTemporalSmoothingEnabled = next.videoHeadTemporalSmoothingEnabled
+        videoHeadTemporalSmoothing = next.videoHeadTemporalSmoothing
+        updateConfig { $0 = next }
+        statusText = language.t("Applied preset: \(preset.nameEn)", "已应用预设场景：\(preset.nameZh)")
+    }
+
+    func saveNewPreset(name: String, note: String = "") {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let snap = currentFullConfigSnapshot()
+        let noteText = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = ScenarioPreset(
+            id: "user.\(UUID().uuidString)",
+            nameEn: trimmed,
+            nameZh: trimmed,
+            noteEn: noteText.isEmpty ? "Custom scenario preset" : noteText,
+            noteZh: noteText.isEmpty ? "自定义场景预设" : noteText,
+            isBuiltIn: false,
+            config: snap
+        )
+        presets.append(preset)
+        presetManager.saveUserPresets(presets)
+        selectedPresetId = preset.id
+        statusText = language.t("Saved preset: \(trimmed)", "已保存预设场景：\(trimmed)")
+    }
+
+    func updateSelectedPreset() {
+        guard let idx = presets.firstIndex(where: { $0.id == selectedPresetId }), !presets[idx].isBuiltIn else {
+            return
+        }
+        presets[idx].config = currentFullConfigSnapshot()
+        presetManager.saveUserPresets(presets)
+        let name = presets[idx].displayName(language)
+        statusText = language.t("Updated preset: \(name)", "已更新预设场景：\(name)")
+    }
+
+    func deletePreset(id: String) {
+        guard let idx = presets.firstIndex(where: { $0.id == id }), !presets[idx].isBuiltIn else { return }
+        let name = presets[idx].displayName(language)
+        presets.remove(at: idx)
+        presetManager.saveUserPresets(presets)
+        if selectedPresetId == id {
+            selectedPresetId = presets.first?.id ?? "builtin.standard"
+        }
+        statusText = language.t("Deleted preset: \(name)", "已删除预设场景：\(name)")
+    }
+
+    func exportSelectedPreset() {
+        guard let preset = selectedPreset else { return }
+        let panel = NSSavePanel()
+        panel.title = language.t("Export Preset JSON", "导出预设场景 (JSON)")
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "\(preset.displayName(language)).json"
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                var copy = preset
+                copy.config = currentFullConfigSnapshot()
+                try presetManager.exportPreset(copy, to: url)
+                statusText = language.t("Exported preset to \(url.lastPathComponent)", "已导出预设至：\(url.lastPathComponent)")
+            } catch {
+                statusText = language.t("Export failed: \(error.localizedDescription)", "导出预设失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func importPresetFromDisk() {
+        let panel = NSOpenPanel()
+        panel.title = language.t("Import Preset JSON", "导入预设场景 (JSON)")
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let imported = try presetManager.importPreset(from: url)
+                presets.append(imported)
+                presetManager.saveUserPresets(presets)
+                applyPreset(imported)
+            } catch {
+                statusText = language.t("Import failed: \(error.localizedDescription)", "导入预设失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func resetAllSettings() {
+        if let standard = presets.first(where: { $0.id == "builtin.standard" }) {
+            applyPreset(standard)
+        } else {
+            var def = PipelineConfig()
+            if let first = availableSwapModels.first, !availableSwapModels.contains(def.swapModel) {
+                def.swapModel = first
+            }
+            updateConfig { $0 = def }
+        }
+        statusText = language.t("Reset all settings to default", "已重置所有设置为默认值")
+    }
+
+    // MARK: - Target Reference Face (for FaceFusion Reference Selector Mode)
+
+    func pickTargetReferenceFace() {
+        let panel = NSOpenPanel()
+        panel.title = language.t("Select Target Person Reference Photo", "选择要匹配的目标人物参考照")
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url, let cg = loadOrientedCGImage(from: url) {
+            let nsImg = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            targetReferenceImage = nsImg
+            modelLoadQueue.async { [weak self] in
+                guard let self else { return }
+                let ok = self.engine.setTargetReferenceImage(nsImg)
+                DispatchQueue.main.async {
+                    self.hasValidTargetReferenceFace = ok
+                    self.statusText = ok
+                        ? self.language.t("Target reference face locked.", "已锁定目标人物参考人脸。")
+                        : self.language.t("No clear face found in target reference.", "目标参考照中未检测到清晰人脸。")
+                }
+            }
+        }
+    }
+
+    func clearTargetReferenceFace() {
+        targetReferenceImage = nil
+        hasValidTargetReferenceFace = false
+        engine.clearTargetReferenceImage()
     }
 
     // MARK: - Config Mutation & Lazy Model Loading
@@ -513,13 +677,15 @@ final class CameraController: NSObject, ObservableObject {
     func exportProcessedPhoto() {
         guard let img = photoProcessed else { return }
         let panel = NSSavePanel()
-        panel.title = "导出处理后的图片"
-        panel.allowedContentTypes = [.png, .jpeg]
+        panel.title = language.t("Export Processed Photo", "导出处理后的图片")
+        let isJPEG = (config.photoExportFormat == .jpeg)
+        panel.allowedContentTypes = isJPEG ? [.jpeg, .png] : [.png, .jpeg]
         let baseName = photoURL?.deletingPathExtension().lastPathComponent ?? "output"
-        panel.nameFieldStringValue = "\(baseName)_facefusion.png"
+        let ext = isJPEG ? "jpg" : "png"
+        panel.nameFieldStringValue = "\(baseName)_facefusion.\(ext)"
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try MediaProcessor.saveImage(img, to: url)
+                try MediaProcessor.saveImage(img, to: url, jpegQuality: config.photoExportQuality)
                 statusText = "图片已导出至：\(url.lastPathComponent)"
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch {
@@ -574,6 +740,13 @@ final class CameraController: NSObject, ObservableObject {
         videoFrameText = ""
         let info = MediaProcessor.inspectVideo(at: url)
         videoPreviewFrame = info.thumbnail
+        videoDurationSec = info.durationSec
+        if config.trimEndSec <= 0 || config.trimEndSec > info.durationSec {
+            updateConfig { cfg in
+                cfg.trimStartSec = min(cfg.trimStartSec, max(0, info.durationSec - 0.1))
+                cfg.trimEndSec = info.durationSec
+            }
+        }
         videoInfoText = String(
             format: "%@ · %.0f×%.0f · %.1f FPS · %.1f 秒",
             url.lastPathComponent, info.size.width, info.size.height, info.fps, info.durationSec
@@ -787,9 +960,23 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         var camCfg = PipelineConfig()
         camCfg.swapEnabled = fullCfg.swapEnabled
         camCfg.swapModel = fullCfg.swapModel
+        camCfg.swapBlend = fullCfg.swapBlend
         camCfg.colorTransferEnabled = fullCfg.colorTransferEnabled
-        camCfg.useFaceParserMask = fullCfg.useFaceParserMask
-        camCfg.faceSelector = .largest
+        camCfg.colorTransferStrength = fullCfg.colorTransferStrength
+        camCfg.maskTypes = fullCfg.maskTypes
+        camCfg.maskBlur = fullCfg.maskBlur
+        camCfg.maskScale = fullCfg.maskScale
+        camCfg.maskPaddingTop = fullCfg.maskPaddingTop
+        camCfg.maskPaddingRight = fullCfg.maskPaddingRight
+        camCfg.maskPaddingBottom = fullCfg.maskPaddingBottom
+        camCfg.maskPaddingLeft = fullCfg.maskPaddingLeft
+        camCfg.maskRegions = fullCfg.maskRegions
+        camCfg.faceDetectorScore = fullCfg.faceDetectorScore
+        camCfg.minFaceSizeRatio = fullCfg.minFaceSizeRatio
+        camCfg.temporalSmoothing = fullCfg.temporalSmoothing
+        camCfg.faceSelectorMode = .one
+        camCfg.faceSelectorOrder = .largeSmall
+        camCfg.faceSelectorIndex = 0
 
         // Periodic local CoreML NSFW safety check (~once per second, ~2.9 ms overhead)
         webcamNSFWCounter &+= 1

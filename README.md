@@ -10,15 +10,15 @@
 
 ---
 
-## 📦 下载与小白安装指南（v1.0.10）
+## 📦 下载与小白安装指南（v1.0.11）
 
-[下载 v1.0.10（轻量版 DMG）](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.10) · [查看全部 Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
+[下载 v1.0.11（轻量版 DMG）](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.11) · [查看全部 Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
 
 ### 第一步：安装轻量版 DMG（开箱即可玩「图片/视频换脸」，无需配环境）
 
 > **系统要求**：macOS 14.0 或更新版本 + Apple Silicon（M1 / M2 / M3 / M4 / M5 芯片 Mac）。
 
-1. 前往 Releases 下载 `FaceFusionMac-v1.0.10-macos-arm64.dmg`（可选：下载同名 `.sha256` 文件放在同一文件夹，在终端运行 `shasum -a 256 -c FaceFusionMac-v1.0.10-macos-arm64.dmg.sha256` 校验完整性）。
+1. 前往 Releases 下载 `FaceFusionMac-v1.0.11-macos-arm64.dmg`（可选：下载同名 `.sha256` 文件放在同一文件夹，在终端运行 `shasum -a 256 -c FaceFusionMac-v1.0.11-macos-arm64.dmg.sha256` 校验完整性）。
 2. 双击打开 DMG，把 **FaceFusionMac.app** 拖进右侧的「应用程序（Applications）」文件夹，然后推出磁盘映像。（如果之前装过旧版，请先退出旧版再替换）
 3. **首次打开若提示“无法验证开发者 / 已损坏”**（因开源应用采用本地临时签名、未购买 Apple 公证证书），只需在「终端」执行下面一行命令放行即可：
    ```bash
@@ -40,7 +40,7 @@
 | :--- | :--- | :--- | :--- |
 | **✨ 图片/视频换脸（Face Swap）** | 替换**五官 + 脸颊/下颌轮廓**（512px 语义遮罩 + 轮廓自适应），保留原图发型、耳朵、衣服与背景 | **极速 · 开箱即用**（轻量 DMG 直接支持） | 原图发型与脸型本身比较搭，追求高清快速 |
 | **🤯 图片换头（Photo Head Swap）** | 替换**整颗头（五官 + 脸型 + 披肩长发 + 发际线）**，参考图无眼镜时自动清除原图眼镜、镜腿与反光 | **约 15–30 秒/张**（共享常驻进程，支持 3 档画质/速度） | 脸型差异大、长短发切换、去眼镜整头替换 |
-| **🎬 视频换头（Video Head Swap）** | 支持 **LivePortrait 3D 神经驱动（首帧换头 + 512px 表情/口型/姿态驱动）** 与 **逐帧生成（短视频时序平滑）** | **LivePortrait ~2 秒/帧**，需配置本地 `HeadRuntime` | 口播视频彻底去眼镜、换长发，或短视频整头精修 |
+| **🎬 视频换头（Video Head Swap）** | 支持 **LivePortrait 3D 神经驱动（转场自动重锚 + 动态追踪原视频背景 + CoreML 加速）** 与 **逐帧生成（短视频时序平滑）** | **CoreML/ANE 加速 + 原始帧零压缩传输**，需配置本地 `HeadRuntime` | 多转场 Vlog 换头、口播视频彻底去眼镜、换长发，或短视频整头精修 |
 
 ---
 

@@ -12,12 +12,15 @@ struct ContentView: View {
             Divider()
             HSplitView {
                 sidebar
-                    .frame(minWidth: 320, idealWidth: 350, maxWidth: 400)
+                    .frame(minWidth: 340, idealWidth: 375, maxWidth: 440)
                 mainStage
                     .frame(minWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(isPresented: $studio.showSavePresetSheet) {
+            savePresetSheet
+        }
         .onAppear {
             if let outDir = ProcessInfo.processInfo.environment["FACEFUSION_CAPTURE_DIR"], !outDir.isEmpty {
                 captureAllModeScreenshots(to: outDir)
@@ -130,9 +133,12 @@ struct ContentView: View {
     private var sidebar: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
+                    scenarioPresetsCard
                     sourceFacesCard
                     faceSwapperCard
+                    faceMaskerCard
+                    faceSelectorCard
                     faceEnhancerCard
                     lipSyncerCard
                     faceEditorCard
@@ -140,6 +146,7 @@ struct ContentView: View {
                     colorizerCard
                     backgroundRemoverCard
                     extraToolsCard
+                    outputSettingsCard
                 }
                 .padding(14)
             }
@@ -160,6 +167,160 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
         }
+    }
+
+    // MARK: - Card 0: Scenario Presets Manager
+
+    private var scenarioPresetsCard: some View {
+        let isCustomSelected = (studio.selectedPreset?.isBuiltIn == false)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(lang.t("Scenario Presets", "场景预设 (Presets)"), systemImage: "slider.horizontal.below.square.filled.and.square")
+                    .font(.subheadline.bold())
+                Spacer()
+                Menu {
+                    Button(lang.t("Save Current as New Preset…", "另存为新预设…")) {
+                        studio.newPresetName = ""
+                        studio.newPresetNote = ""
+                        studio.showSavePresetSheet = true
+                    }
+                    if isCustomSelected {
+                        Button(lang.t("Overwrite Selected Preset", "覆盖更新当前预设")) {
+                            studio.updateSelectedPreset()
+                        }
+                        Button(lang.t("Delete Selected Preset", "删除当前预设"), role: .destructive) {
+                            studio.deletePreset(id: studio.selectedPresetId)
+                        }
+                    }
+                    Divider()
+                    Button(lang.t("Import Preset JSON…", "导入预设 (JSON)…")) {
+                        studio.importPresetFromDisk()
+                    }
+                    Button(lang.t("Export Current Preset JSON…", "导出当前预设 (JSON)…")) {
+                        studio.exportSelectedPreset()
+                    }
+                    Divider()
+                    Button(lang.t("Reset All Settings to Default", "重置所有设置为默认")) {
+                        studio.resetAllSettings()
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 22)
+            }
+
+            HStack(spacing: 6) {
+                Picker("", selection: Binding(
+                    get: { studio.selectedPresetId },
+                    set: { id in
+                        if let preset = studio.presets.first(where: { $0.id == id }) {
+                            studio.applyPreset(preset)
+                        }
+                    }
+                )) {
+                    Section(lang.t("Built-in Scenarios", "内置场景预设")) {
+                        ForEach(studio.presets.filter(\.isBuiltIn)) { p in
+                            Text(p.displayName(lang)).tag(p.id)
+                        }
+                    }
+                    let userPresets = studio.presets.filter { !$0.isBuiltIn }
+                    if !userPresets.isEmpty {
+                        Section(lang.t("My Saved Presets", "我的自定义预设")) {
+                            ForEach(userPresets) { p in
+                                Text("★ " + p.displayName(lang)).tag(p.id)
+                            }
+                        }
+                    }
+                }
+                .labelsHidden()
+
+                Button(action: {
+                    studio.newPresetName = ""
+                    studio.newPresetNote = ""
+                    studio.showSavePresetSheet = true
+                }) {
+                    Image(systemName: "plus.rectangle.on.folder")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.small)
+                .help(lang.t("Save current settings as a new preset", "将当前所有参数保存为新场景预设"))
+
+                if isCustomSelected {
+                    Button(action: { studio.updateSelectedPreset() }) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.system(size: 11))
+                    }
+                    .controlSize(.small)
+                    .help(lang.t("Update selected custom preset", "覆盖保存当前自定义预设"))
+
+                    Button(action: { studio.deletePreset(id: studio.selectedPresetId) }) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    }
+                    .controlSize(.small)
+                    .help(lang.t("Delete selected custom preset", "删除当前自定义预设"))
+                }
+            }
+
+            if let note = studio.selectedPreset?.displayNote(lang), !note.isEmpty {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var savePresetSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(lang.t("Save Scenario Preset", "保存自定义场景预设"))
+                .font(.headline)
+            Text(lang.t(
+                "Saves all FaceFusion settings (model, masker, regions, detector, selector, enhancers, face editor, trim & export codec).",
+                "将保存当前全部 FaceFusion 参数（模型、遮罩与语义区域、检测与筛选、修复超分、表情微调及视频导出设置）。"
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(lang.t("Preset Name", "预设名称"))
+                    .font(.caption.bold())
+                TextField(lang.t("e.g. Studio Interview HD", "例如：暗光采访精修 / 竖屏口播"), text: $studio.newPresetName)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(lang.t("Notes (Optional)", "场景说明（可选）"))
+                    .font(.caption.bold())
+                TextField(lang.t("When to use this preset…", "适用场景备注…"), text: $studio.newPresetNote)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack {
+                Spacer()
+                Button(lang.t("Cancel", "取消")) {
+                    studio.showSavePresetSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+                Button(lang.t("Save Preset", "保存预设")) {
+                    studio.saveNewPreset(name: studio.newPresetName, note: studio.newPresetNote)
+                    studio.showSavePresetSheet = false
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+                .disabled(studio.newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
     }
 
     // MARK: - Card 1: Multi-Source Reference Faces
@@ -300,28 +461,249 @@ struct ContentView: View {
                 }
 
                 HStack {
-                    Text(lang.t("Target Face", "目标人脸选择"))
+                    Text(lang.t("Pixel Boost", "像素增强 (Pixel Boost)"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Picker("", selection: Binding(
-                        get: { studio.config.faceSelector },
-                        set: { s in studio.updateConfig { $0.faceSelector = s } }
+                        get: { studio.config.swapPixelBoost },
+                        set: { b in studio.updateConfig { $0.swapPixelBoost = b } }
+                    )) {
+                        ForEach(SwapPixelBoost.allCases) { boost in
+                            Text(boost.title(lang)).tag(boost)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 165)
+                }
+
+                sliderRow(title: lang.t("Swap Blend Strength", "换脸融合强度"), valueText: "\(Int(studio.config.swapBlend * 100))%", value: Binding(get: { studio.config.swapBlend }, set: { v in studio.updateConfig { $0.swapBlend = v } }), range: 0.05...1.0)
+
+                toggleRow(lang.t("Color & Lighting Transfer (Reinhard)", "肤色与光影匹配 (Reinhard)"), isOn: Binding(get: { studio.config.colorTransferEnabled }, set: { v in studio.updateConfig { $0.colorTransferEnabled = v } }))
+
+                if studio.config.colorTransferEnabled {
+                    sliderRow(title: lang.t("Color Transfer Strength", "肤色迁移强度"), valueText: "\(Int(studio.config.colorTransferStrength * 100))%", value: Binding(get: { studio.config.colorTransferStrength }, set: { v in studio.updateConfig { $0.colorTransferStrength = v } }), range: 0.1...1.0)
+                }
+
+                sliderRow(title: lang.t("Temporal Smoothing (Anti-Jitter)", "视频关键点防抖平滑"), valueText: "\(Int(studio.config.temporalSmoothing * 100))%", value: Binding(get: { studio.config.temporalSmoothing }, set: { v in studio.updateConfig { $0.temporalSmoothing = v } }), range: 0.0...0.85)
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    // MARK: - Face Masker Card (FaceFusion face_masker)
+
+    private var faceMaskerCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: { withAnimation(.easeInOut(duration: 0.15)) { studio.expandMasker.toggle() } }) {
+                HStack {
+                    Label(lang.t("Face Masker", "人脸遮罩 (Face Masker)"), systemImage: "circle.dashed.inset.filled")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Text(studio.config.maskTypes.map { $0.title(lang) }.sorted().joined(separator: " + "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: studio.expandMasker ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if studio.expandMasker {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(lang.t("Mask Types (Combinable)", "遮罩类型（可多选组合）"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ForEach(FaceMaskType.allCases) { mType in
+                            let selected = studio.config.maskTypes.contains(mType)
+                            Button(action: {
+                                studio.updateConfig { cfg in
+                                    if cfg.maskTypes.contains(mType) {
+                                        if cfg.maskTypes.count > 1 { cfg.maskTypes.remove(mType) }
+                                    } else {
+                                        cfg.maskTypes.insert(mType)
+                                    }
+                                }
+                            }) {
+                                Text(mType.title(lang))
+                                    .font(.caption2.weight(selected ? .semibold : .regular))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(selected ? Color.indigo.opacity(0.22) : Color.secondary.opacity(0.10))
+                                    .foregroundStyle(selected ? .indigo : .primary)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                sliderRow(title: lang.t("Mask Blur / Feather", "遮罩羽化边缘"), valueText: "\(Int(studio.config.maskBlur * 100))%", value: Binding(get: { studio.config.maskBlur }, set: { v in studio.updateConfig { $0.maskBlur = v } }), range: 0.02...0.80)
+                sliderRow(title: lang.t("Oval Coverage Scale", "椭圆遮罩覆盖范围"), valueText: String(format: "%.2f×", studio.config.maskScale), value: Binding(get: { studio.config.maskScale }, set: { v in studio.updateConfig { $0.maskScale = v } }), range: 0.75...1.25)
+
+                Divider()
+                Text(lang.t("Mask Padding (Top / Right / Bottom / Left)", "遮罩四边裁剪 (上 / 右 / 下 / 左)"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                sliderRow(title: lang.t("Padding Top (Bangs)", "上边距（避开刘海）"), valueText: "\(studio.config.maskPaddingTop)%", value: Binding(get: { Double(studio.config.maskPaddingTop) }, set: { v in studio.updateConfig { $0.maskPaddingTop = Int(v.rounded()) } }), range: 0...45)
+                sliderRow(title: lang.t("Padding Bottom (Chin/Collar)", "下边距（避开衣领/胡须）"), valueText: "\(studio.config.maskPaddingBottom)%", value: Binding(get: { Double(studio.config.maskPaddingBottom) }, set: { v in studio.updateConfig { $0.maskPaddingBottom = Int(v.rounded()) } }), range: 0...45)
+                HStack(spacing: 10) {
+                    sliderRow(title: lang.t("Left", "左边距"), valueText: "\(studio.config.maskPaddingLeft)%", value: Binding(get: { Double(studio.config.maskPaddingLeft) }, set: { v in studio.updateConfig { $0.maskPaddingLeft = Int(v.rounded()) } }), range: 0...45)
+                    sliderRow(title: lang.t("Right", "右边距"), valueText: "\(studio.config.maskPaddingRight)%", value: Binding(get: { Double(studio.config.maskPaddingRight) }, set: { v in studio.updateConfig { $0.maskPaddingRight = Int(v.rounded()) } }), range: 0...45)
+                }
+
+                if studio.config.maskTypes.contains(.region) {
+                    Divider()
+                    HStack {
+                        Text(lang.t("FaceParser Semantic Regions", "语义遮罩区域 (BiSeNet)"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(lang.t("Default", "默认")) {
+                            studio.updateConfig { $0.maskRegions = FaceMaskRegion.defaultFaceRegions }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(.indigo)
+                    }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 56), spacing: 5)], spacing: 5) {
+                        ForEach(FaceMaskRegion.allCases) { region in
+                            let on = studio.config.maskRegions.contains(region)
+                            Button(action: {
+                                studio.updateConfig { cfg in
+                                    if cfg.maskRegions.contains(region) {
+                                        cfg.maskRegions.remove(region)
+                                    } else {
+                                        cfg.maskRegions.insert(region)
+                                    }
+                                }
+                            }) {
+                                Text(region.title(lang))
+                                    .font(.caption2.weight(on ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 3)
+                                    .background(on ? Color.indigo.opacity(0.22) : Color.secondary.opacity(0.10))
+                                    .foregroundStyle(on ? .indigo : .secondary)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    // MARK: - Face Detector & Face Selector Card (FaceFusion face_detector & face_selector)
+
+    private var faceSelectorCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: { withAnimation(.easeInOut(duration: 0.15)) { studio.expandSelector.toggle() } }) {
+                HStack {
+                    Label(lang.t("Face Detector & Selector", "人脸检测与筛选 (Selector)"), systemImage: "viewfinder.rectangular")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Text(studio.config.faceSelectorMode.title(lang))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: studio.expandSelector ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if studio.expandSelector {
+                HStack {
+                    Text(lang.t("Selector Mode", "筛选模式"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { studio.config.faceSelectorMode },
+                        set: { m in studio.updateConfig { $0.faceSelectorMode = m } }
                     )) {
                         ForEach(FaceSelectorMode.allCases) { mode in
                             Text(mode.title(lang)).tag(mode)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 125)
+                    .frame(width: 155)
                 }
 
-                sliderRow(title: lang.t("Swap Blend Strength", "换脸融合强度"), valueText: "\(Int(studio.config.swapBlend * 100))%", value: Binding(get: { studio.config.swapBlend }, set: { v in studio.updateConfig { $0.swapBlend = v } }), range: 0.1...1.0)
-                sliderRow(title: lang.t("Mask Feather Blur", "遮罩羽化边缘"), valueText: "\(Int(studio.config.maskBlur * 100))%", value: Binding(get: { studio.config.maskBlur }, set: { v in studio.updateConfig { $0.maskBlur = v } }), range: 0.08...0.60)
-                sliderRow(title: lang.t("Mask Coverage Scale", "遮罩覆盖范围"), valueText: String(format: "%.2f×", studio.config.maskScale), value: Binding(get: { studio.config.maskScale }, set: { v in studio.updateConfig { $0.maskScale = v } }), range: 0.80...1.18)
+                HStack {
+                    Text(lang.t("Face Order", "人脸排序规则"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { studio.config.faceSelectorOrder },
+                        set: { o in studio.updateConfig { $0.faceSelectorOrder = o } }
+                    )) {
+                        ForEach(FaceSelectorOrder.allCases) { order in
+                            Text(order.title(lang)).tag(order)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 155)
+                }
 
-                toggleRow(lang.t("Color & Lighting Transfer (Reinhard)", "肤色与光影匹配 (Reinhard)"), isOn: Binding(get: { studio.config.colorTransferEnabled }, set: { v in studio.updateConfig { $0.colorTransferEnabled = v } }))
-                toggleRow(lang.t("Smart Occlusion Mask (FaceParser)", "智能防头发/眼镜遮罩 (FaceParser)"), isOn: Binding(get: { studio.config.useFaceParserMask }, set: { v in studio.updateConfig { $0.useFaceParserMask = v } }))
+                if studio.config.faceSelectorMode == .one {
+                    HStack {
+                        Text(lang.t("Target Face Index", "目标人脸序号"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Stepper(
+                            "#\(studio.config.faceSelectorIndex + 1)",
+                            value: Binding(
+                                get: { studio.config.faceSelectorIndex },
+                                set: { v in studio.updateConfig { $0.faceSelectorIndex = max(0, min(7, v)) } }
+                            ),
+                            in: 0...7
+                        )
+                        .font(.caption.monospacedDigit())
+                        .controlSize(.small)
+                    }
+                }
+
+                if studio.config.faceSelectorMode == .reference {
+                    HStack(spacing: 8) {
+                        if let refImg = studio.targetReferenceImage {
+                            Image(nsImage: refImg)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 34, height: 34)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        Button(action: { studio.pickTargetReferenceFace() }) {
+                            Label(lang.t("Pick Target Face", "选择目标人物照"), systemImage: "person.crop.rectangle.badge.plus")
+                                .font(.caption)
+                        }
+                        .controlSize(.small)
+                        if studio.targetReferenceImage != nil {
+                            Button(lang.t("Clear", "清除")) { studio.clearTargetReferenceFace() }
+                                .buttonStyle(.plain)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    sliderRow(title: lang.t("Reference Face Distance", "目标匹配距离阈值"), valueText: String(format: "%.2f", studio.config.referenceFaceDistance), value: Binding(get: { studio.config.referenceFaceDistance }, set: { v in studio.updateConfig { $0.referenceFaceDistance = v } }), range: 0.15...1.40)
+                }
+
+                Divider()
+                sliderRow(title: lang.t("Detector Score Threshold", "人脸检测置信度阈值"), valueText: String(format: "%.2f", studio.config.faceDetectorScore), value: Binding(get: { studio.config.faceDetectorScore }, set: { v in studio.updateConfig { $0.faceDetectorScore = v } }), range: 0.05...0.95)
+                sliderRow(title: lang.t("Min Face Size Filter", "最小人脸尺寸过滤"), valueText: "\(Int(studio.config.minFaceSizeRatio * 100))%", value: Binding(get: { studio.config.minFaceSizeRatio }, set: { v in studio.updateConfig { $0.minFaceSizeRatio = v } }), range: 0.0...0.25)
             }
         }
         .padding(12)
@@ -411,6 +793,7 @@ struct ContentView: View {
                 sliderRow(title: lang.t("Mouth Open", "张嘴幅度"), valueText: String(format: "%+.2f", studio.config.editMouthOpen), value: Binding(get: { studio.config.editMouthOpen }, set: { v in studio.updateConfig { $0.editMouthOpen = v } }), range: -1.0...1.0)
                 sliderRow(title: lang.t("Eyebrow Raise", "眉毛扬起"), valueText: String(format: "%+.2f", studio.config.editEyebrow), value: Binding(get: { studio.config.editEyebrow }, set: { v in studio.updateConfig { $0.editEyebrow = v } }), range: -1.0...1.0)
                 sliderRow(title: lang.t("Gaze Horizontal", "视线左右"), valueText: String(format: "%+.2f", studio.config.editGazeH), value: Binding(get: { studio.config.editGazeH }, set: { v in studio.updateConfig { $0.editGazeH = v } }), range: -1.0...1.0)
+                sliderRow(title: lang.t("Gaze Vertical", "视线上下"), valueText: String(format: "%+.2f", studio.config.editGazeV), value: Binding(get: { studio.config.editGazeV }, set: { v in studio.updateConfig { $0.editGazeV = v } }), range: -1.0...1.0)
                 sliderRow(title: lang.t("Head Pitch", "抬头 / 低头 (Pitch)"), valueText: String(format: "%+.2f", studio.config.editHeadPitch), value: Binding(get: { studio.config.editHeadPitch }, set: { v in studio.updateConfig { $0.editHeadPitch = v } }), range: -1.0...1.0)
                 sliderRow(title: lang.t("Head Yaw", "左右转头 (Yaw)"), valueText: String(format: "%+.2f", studio.config.editHeadYaw), value: Binding(get: { studio.config.editHeadYaw }, set: { v in studio.updateConfig { $0.editHeadYaw = v } }), range: -1.0...1.0)
                 sliderRow(title: lang.t("Head Roll", "左右歪头 (Roll)"), valueText: String(format: "%+.2f", studio.config.editHeadRoll), value: Binding(get: { studio.config.editHeadRoll }, set: { v in studio.updateConfig { $0.editHeadRoll = v } }), range: -1.0...1.0)
@@ -499,7 +882,7 @@ struct ContentView: View {
 
     private var extraToolsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(lang.t("Upscaler & Debug Tools", "画质增强与调试工具"), systemImage: "wand.and.stars")
+            Label(lang.t("Frame Enhancer & Debugger", "全画面超分与调试工具"), systemImage: "wand.and.stars")
                 .font(.subheadline.bold())
 
             HStack {
@@ -517,7 +900,143 @@ struct ContentView: View {
                 .disabled(!studio.modelsReady)
             }
 
-            toggleRow(lang.t("Face Box & 5-Point Landmark Overlay", "人脸框与 5 点关键点调试叠加"), isOn: Binding(get: { studio.config.debuggerEnabled }, set: { v in studio.updateConfig { $0.debuggerEnabled = v } }))
+            if studio.config.frameEnhancerModel != .none {
+                sliderRow(title: lang.t("Frame Enhancer Blend", "超分融合强度"), valueText: "\(Int(studio.config.frameEnhancerBlend * 100))%", value: Binding(get: { studio.config.frameEnhancerBlend }, set: { v in studio.updateConfig { $0.frameEnhancerBlend = v } }), range: 0.1...1.0)
+            }
+
+            toggleRow(lang.t("Face Debugger Overlay", "人脸调试叠加 (Face Debugger)"), isOn: Binding(get: { studio.config.debuggerEnabled }, set: { v in studio.updateConfig { $0.debuggerEnabled = v } }))
+
+            if studio.config.debuggerEnabled {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 85), spacing: 5)], spacing: 5) {
+                    ForEach(FaceDebuggerItem.allCases) { item in
+                        let on = studio.config.debuggerItems.contains(item)
+                        Button(action: {
+                            studio.updateConfig { cfg in
+                                if cfg.debuggerItems.contains(item) {
+                                    if cfg.debuggerItems.count > 1 { cfg.debuggerItems.remove(item) }
+                                } else {
+                                    cfg.debuggerItems.insert(item)
+                                }
+                            }
+                        }) {
+                            Text(item.title(lang))
+                                .font(.caption2.weight(on ? .semibold : .regular))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 3)
+                                .background(on ? Color.indigo.opacity(0.22) : Color.secondary.opacity(0.10))
+                                .foregroundStyle(on ? .indigo : .secondary)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    // MARK: - Output Creation & Video Trim Card (FaceFusion output_creation & trim_frame)
+
+    private var outputSettingsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: { withAnimation(.easeInOut(duration: 0.15)) { studio.expandOutput.toggle() } }) {
+                HStack {
+                    Label(lang.t("Output & Video Trim", "导出参数与片段裁剪"), systemImage: "film.circle")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Text("Q\(studio.config.videoQuality) · \(studio.config.outputResolutionLimit.rawValue)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: studio.expandOutput ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if studio.expandOutput {
+                sliderRow(title: lang.t("Output Video Quality", "视频导出画质 (码率)"), valueText: "\(studio.config.videoQuality)%", value: Binding(get: { Double(studio.config.videoQuality) }, set: { v in studio.updateConfig { $0.videoQuality = Int(v.rounded()) } }), range: 10...100)
+
+                HStack {
+                    Text(lang.t("Resolution Limit", "导出分辨率上限"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { studio.config.outputResolutionLimit },
+                        set: { r in studio.updateConfig { $0.outputResolutionLimit = r } }
+                    )) {
+                        ForEach(OutputResolutionLimit.allCases) { r in
+                            Text(r.title(lang)).tag(r)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 145)
+                }
+
+                toggleRow(lang.t("Keep Original Audio", "保留视频原音轨"), isOn: Binding(get: { studio.config.keepAudio }, set: { v in studio.updateConfig { $0.keepAudio = v } }))
+
+                Divider()
+
+                toggleRow(lang.t("Trim Video Time Range", "仅处理指定时间段 (Trim)"), isOn: Binding(get: { studio.config.trimEnabled }, set: { v in studio.updateConfig { $0.trimEnabled = v } }))
+
+                if studio.config.trimEnabled {
+                    let maxDur = max(studio.videoDurationSec, 10.0)
+                    sliderRow(
+                        title: lang.t("Trim Start (sec)", "开始时间（秒）"),
+                        valueText: String(format: "%.1fs", studio.config.trimStartSec),
+                        value: Binding(
+                            get: { min(studio.config.trimStartSec, maxDur) },
+                            set: { v in
+                                studio.updateConfig { cfg in
+                                    cfg.trimStartSec = v
+                                    if cfg.trimEndSec > 0 && cfg.trimEndSec <= v + 0.1 {
+                                        cfg.trimEndSec = min(maxDur, v + 1.0)
+                                    }
+                                }
+                            }
+                        ),
+                        range: 0.0...max(0.5, maxDur - 0.5)
+                    )
+                    sliderRow(
+                        title: lang.t("Trim End (sec, 0=Full)", "结束时间（秒，0=到结尾）"),
+                        valueText: studio.config.trimEndSec <= 0.05
+                            ? lang.t("End", "结尾")
+                            : String(format: "%.1fs", studio.config.trimEndSec),
+                        value: Binding(
+                            get: { min(studio.config.trimEndSec, maxDur) },
+                            set: { v in studio.updateConfig { $0.trimEndSec = v } }
+                        ),
+                        range: 0.0...maxDur
+                    )
+                }
+
+                Divider()
+
+                HStack {
+                    Text(lang.t("Photo Format", "图片导出格式"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { studio.config.photoExportFormat },
+                        set: { f in studio.updateConfig { $0.photoExportFormat = f } }
+                    )) {
+                        ForEach(PhotoExportFormat.allCases) { f in
+                            Text(f.title(lang)).tag(f)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 145)
+                }
+
+                if studio.config.photoExportFormat == .jpeg {
+                    sliderRow(title: lang.t("JPEG Quality", "JPEG 压缩质量"), valueText: "\(studio.config.photoExportQuality)%", value: Binding(get: { Double(studio.config.photoExportQuality) }, set: { v in studio.updateConfig { $0.photoExportQuality = Int(v.rounded()) } }), range: 50...100)
+                }
+            }
         }
         .padding(12)
         .background(Color(nsColor: .controlBackgroundColor))
@@ -724,6 +1243,40 @@ struct ContentView: View {
                     .labelsHidden()
                     .frame(width: 140)
                     .disabled(studio.isProcessingVideo)
+
+                    if studio.videoHeadSwapEngineMode == .fastDriven {
+                        Toggle(isOn: Binding(
+                            get: { studio.config.headSwapAutoReanchorOnCut },
+                            set: { v in studio.updateConfig { $0.headSwapAutoReanchorOnCut = v } }
+                        )) {
+                            Label(
+                                lang.t("Scene Cut Re-Anchor", "转场自动重锚"),
+                                systemImage: "film.stack"
+                            )
+                            .font(.caption.weight(.medium))
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(studio.isProcessingVideo)
+
+                        if studio.config.headSwapAutoReanchorOnCut {
+                            Slider(
+                                value: Binding(
+                                    get: { studio.config.headSwapSceneCutThreshold },
+                                    set: { v in studio.updateConfig { $0.headSwapSceneCutThreshold = v } }
+                                ),
+                                in: 0.08...0.32
+                            )
+                            .controlSize(.small)
+                            .frame(width: 72)
+                            .disabled(studio.isProcessingVideo)
+                            .help(lang.t("Lower = more sensitive to subtle cuts/transitions", "数值越低对转场/切镜越敏感（默认 0.15）"))
+                            Text(String(format: "%.2f", studio.config.headSwapSceneCutThreshold))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 30, alignment: .trailing)
+                        }
+                    }
 
                     if studio.videoHeadSwapEngineMode == .perFrame {
                         Toggle(isOn: $studio.videoHeadTemporalSmoothingEnabled) {

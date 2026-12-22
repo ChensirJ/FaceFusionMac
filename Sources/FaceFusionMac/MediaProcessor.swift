@@ -7,24 +7,6 @@ import ImageIO
 import Metal
 import UniformTypeIdentifiers
 
-enum VideoExportCodec: String, CaseIterable, Identifiable {
-    case h264 = "H.264 (Fast & Compatible)"
-    case hevc = "HEVC / H.265 (High Efficiency)"
-    var id: String { rawValue }
-    func title(_ lang: AppLanguage) -> String {
-        switch self {
-        case .h264: return lang.t("H.264 (Fast & Compatible)", "H.264 (极速兼容)")
-        case .hevc: return lang.t("HEVC / H.265 (High Efficiency)", "HEVC / H.265 (小体积高画质)")
-        }
-    }
-    var avCodec: AVVideoCodecType {
-        switch self {
-        case .h264: return .h264
-        case .hevc: return .hevc
-        }
-    }
-}
-
 /// Native macOS Photo & Video Processor using CoreMLSwapEngine + Apple M5 Metal + VideoToolbox Pipelining.
 final class MediaProcessor {
     private let ciContext: CIContext
@@ -38,7 +20,7 @@ final class MediaProcessor {
     }
 
     /// Ultra-fast ImageIO hardware-accelerated PNG / JPEG exporter (5-10x faster than NSBitmapImageRep on 4K+ photos).
-    static func saveImage(_ cgImage: CGImage, to url: URL) throws {
+    static func saveImage(_ cgImage: CGImage, to url: URL, jpegQuality: Int = 94) throws {
         let ext = url.pathExtension.lowercased()
         let isJPEG = (ext == "jpg" || ext == "jpeg")
         let utType = isJPEG ? UTType.jpeg.identifier as CFString : UTType.png.identifier as CFString
@@ -46,8 +28,9 @@ final class MediaProcessor {
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, utType, 1, nil) else {
             throw NSError(domain: "MediaProcessor", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法创建图片导出目标"])
         }
+        let q = min(max(Double(jpegQuality) / 100.0, 0.1), 1.0)
         let props: [CFString: Any] = isJPEG
-            ? [kCGImageDestinationLossyCompressionQuality: 0.94]
+            ? [kCGImageDestinationLossyCompressionQuality: q]
             : [:]
         CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
@@ -97,7 +80,7 @@ final class MediaProcessor {
         let isHeadSwap = (headSwapReference != nil)
         let isFastDrivenHead = (isHeadSwap && headSwapEngineMode == .fastDriven)
         let isPerFrameHead = (isHeadSwap && headSwapEngineMode == .perFrame)
-        let isHQFaceSwap = (!isHeadSwap && faceSwapReference != nil && config.swapEnabled && config.faceSelector == .largest)
+        let isHQFaceSwap = (!isHeadSwap && faceSwapReference != nil && config.swapEnabled && config.usesSinglePrimaryFace && !config.hasCustomMaskPadding && !config.maskTypes.contains(.box))
         var effectiveConfig = config
         if isHeadSwap || isHQFaceSwap {
             effectiveConfig.swapEnabled = false
@@ -159,7 +142,10 @@ final class MediaProcessor {
             throw NSError(domain: "MediaProcessor", code: -2, userInfo: [NSLocalizedDescriptionKey: "未找到视频轨道"])
         }
 
-        let durationSec = max(CMTimeGetSeconds(asset.duration), 0.1)
+        let fullDurationSec = max(CMTimeGetSeconds(asset.duration), 0.1)
+        let trimStart = config.trimEnabled ? min(max(0.0, config.trimStartSec), max(0.0, fullDurationSec - 0.1)) : 0.0
+        let rawTrimEnd = (config.trimEnabled && config.trimEndSec > trimStart + 0.05) ? min(config.trimEndSec, fullDurationSec) : fullDurationSec
+        let durationSec = max(0.1, rawTrimEnd - trimStart)
         let nominalFps = Double(videoTrack.nominalFrameRate > 0 ? videoTrack.nominalFrameRate : 30.0)
         let estTotalFrames = max(1, Int(durationSec * nominalFps))
 
@@ -168,14 +154,26 @@ final class MediaProcessor {
         let baseW = Int(abs(transformedSize.width))
         let baseH = Int(abs(transformedSize.height))
         let upscaleFactor = (config.frameEnhancerModel != .none) ? 2 : 1
-        let outW = ((baseW * upscaleFactor) / 2) * 2
-        let outH = ((baseH * upscaleFactor) / 2) * 2
+        var rawOutW = baseW * upscaleFactor
+        var rawOutH = baseH * upscaleFactor
+        if let maxEdge = config.outputResolutionLimit.maxLongEdge, max(rawOutW, rawOutH) > maxEdge {
+            let ratio = Double(maxEdge) / Double(max(rawOutW, rawOutH))
+            rawOutW = Int((Double(rawOutW) * ratio).rounded())
+            rawOutH = Int((Double(rawOutH) * ratio).rounded())
+        }
+        let outW = max(2, (rawOutW / 2) * 2)
+        let outH = max(2, (rawOutH / 2) * 2)
 
         if FileManager.default.fileExists(atPath: outputURL.path) {
             try FileManager.default.removeItem(at: outputURL)
         }
 
         let reader = try AVAssetReader(asset: asset)
+        let startCMTime = CMTime(seconds: trimStart, preferredTimescale: 600)
+        if config.trimEnabled {
+            let durCMTime = CMTime(seconds: durationSec, preferredTimescale: 600)
+            reader.timeRange = CMTimeRange(start: startCMTime, duration: durCMTime)
+        }
         let readerVideoSettings: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferMetalCompatibilityKey as String: true
@@ -184,12 +182,13 @@ final class MediaProcessor {
         videoReaderOutput.alwaysCopiesSampleData = false
         reader.add(videoReaderOutput)
 
-        // Audio track: prefer external lip-sync audio when lipSyncEnabled, else original video audio
+        // Audio track: prefer external lip-sync audio when lipSyncEnabled, else original video audio (if keepAudio is enabled)
         let externalAudioAsset: AVURLAsset? = (config.lipSyncEnabled && lipSyncAudioURL != nil)
             ? AVURLAsset(url: lipSyncAudioURL!)
             : nil
-        let audioTrack: AVAssetTrack? = externalAudioAsset?.tracks(withMediaType: .audio).first
-            ?? asset.tracks(withMediaType: .audio).first
+        let audioTrack: AVAssetTrack? = (config.keepAudio || externalAudioAsset != nil)
+            ? (externalAudioAsset?.tracks(withMediaType: .audio).first ?? asset.tracks(withMediaType: .audio).first)
+            : nil
         let isExternalAudio = (externalAudioAsset != nil && audioTrack?.asset === externalAudioAsset)
 
         var audioReader: AVAssetReader?
@@ -197,9 +196,12 @@ final class MediaProcessor {
         var audioWriterInput: AVAssetWriterInput?
 
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
-        let bitRate = (codec == .hevc)
-            ? max(3_000_000, outW * outH * 3)
-            : max(4_500_000, outW * outH * 4)
+        let qNorm = Double(min(max(config.videoQuality, 10), 100)) / 100.0
+        let qualityScale = 0.25 + qNorm * 1.45
+        let baseBitRate = (codec == .hevc)
+            ? Double(max(2_500_000, outW * outH * 3))
+            : Double(max(3_500_000, outW * outH * 4))
+        let bitRate = Int((baseBitRate * qualityScale).rounded())
         var compressionProps: [String: Any] = [
             AVVideoAverageBitRateKey: bitRate
         ]
@@ -291,7 +293,7 @@ final class MediaProcessor {
                 NSLocalizedDescriptionKey: "无法启动音视频读写器：\(writer.error?.localizedDescription ?? reader.error?.localizedDescription ?? audioReader?.error?.localizedDescription ?? "未知错误")"
             ])
         }
-        writer.startSession(atSourceTime: .zero)
+        writer.startSession(atSourceTime: config.trimEnabled ? startCMTime : .zero)
 
         let group = DispatchGroup()
         let videoDuration = asset.duration
@@ -335,7 +337,8 @@ final class MediaProcessor {
         let canUseFastGPUPath = !isHeadSwap &&
             faceSession == nil &&
             config.swapEnabled &&
-            config.faceSelector == .largest &&
+            config.swapPixelBoost == .x256 &&
+            config.usesSinglePrimaryFace &&
             config.enhancerModel == .none &&
             !config.lipSyncEnabled &&
             !config.ageModifierEnabled &&
@@ -451,7 +454,15 @@ final class MediaProcessor {
 
                     if canUseFastGPUPath {
                         let (blendedCI, _) = engine.processCIImageFast(baseCI, config: config)
-                        outPB = self.renderCIImageToPixelBuffer(blendedCI, pool: adaptor.pixelBufferPool, width: outW, height: outH, colorSpace: srgb)
+                        let finalCI: CIImage
+                        if Int(blendedCI.extent.width) != outW || Int(blendedCI.extent.height) != outH {
+                            let sx = CGFloat(outW) / max(1.0, blendedCI.extent.width)
+                            let sy = CGFloat(outH) / max(1.0, blendedCI.extent.height)
+                            finalCI = blendedCI.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                        } else {
+                            finalCI = blendedCI
+                        }
+                        outPB = self.renderCIImageToPixelBuffer(finalCI, pool: adaptor.pixelBufferPool, width: outW, height: outH, colorSpace: srgb)
                         if frameIdx % 18 == 0 {
                             let scale = min(1.0, 480.0 / max(1.0, blendedCI.extent.width))
                             let thumbCI = blendedCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -536,7 +547,7 @@ final class MediaProcessor {
                     }
                     let elapsed = max(0.01, CFAbsoluteTimeGetCurrent() - startTime)
                     let exportFps = Double(frameIdx) / elapsed
-                    let prog = min(0.99, max(0.0, CMTimeGetSeconds(pts) / durationSec))
+                    let prog = min(0.99, max(0.0, (CMTimeGetSeconds(pts) - trimStart) / durationSec))
                     let remainingFrames = max(0, estTotalFrames - frameIdx)
                     let etaSec = (exportFps > 0.1) ? Double(remainingFrames) / exportFps : 0
                     onProgress(prog, frameIdx, estTotalFrames, exportFps, etaSec, previewFrame)

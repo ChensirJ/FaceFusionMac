@@ -277,7 +277,7 @@ final class HeadGenerationSession {
 
         let proc = Process()
         proc.executableURL = paths.python
-        proc.qualityOfService = .utility
+        proc.qualityOfService = .userInitiated
         proc.arguments = [
             "-u",
             workerScript.path,
@@ -475,11 +475,6 @@ final class HeadGenerationSession {
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
-    try:
-        os.nice(10)
-    except Exception:
-        pass
-
 
     def emit(obj):
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
@@ -489,7 +484,7 @@ final class HeadGenerationSession {
     def configure_mlx_memory():
         try:
             import mlx.core as mx
-            limit = 512 * 1024 * 1024
+            limit = 2048 * 1024 * 1024
             if hasattr(mx, "set_cache_limit"):
                 mx.set_cache_limit(limit)
             elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):

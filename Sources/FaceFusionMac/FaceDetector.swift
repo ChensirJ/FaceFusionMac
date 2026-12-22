@@ -10,18 +10,33 @@ struct DetectedFace {
     let fivePoints: [CGPoint]
     /// Face outline in top-left pixel coordinates, ordered from cheek to cheek.
     let contour: [CGPoint]
+    /// Vision detector confidence score (0.0 ... 1.0)
+    let confidence: Float
+
+    init(boundingBox: CGRect, fivePoints: [CGPoint], contour: [CGPoint], confidence: Float = 1.0) {
+        self.boundingBox = boundingBox
+        self.fivePoints = fivePoints
+        self.contour = contour
+        self.confidence = confidence
+    }
 
     var area: CGFloat { boundingBox.width * boundingBox.height }
     var centerX: CGFloat { boundingBox.midX }
+    var centerY: CGFloat { boundingBox.midY }
 }
 
 /// Uses Apple's hardware-accelerated Vision framework (Apple Neural Engine)
 /// to detect faces and extract bounding boxes + 5 standard alignment keypoints in top-left pixel coordinates.
 final class FaceDetector {
-    /// Detect all faces in **top-left pixel coordinates**, sorted by area descending.
-    func detectAllFaces(in cgImage: CGImage) -> [DetectedFace] {
+    /// Detect all faces in **top-left pixel coordinates**, filtered by confidence score & min size, sorted by area descending.
+    func detectAllFaces(
+        in cgImage: CGImage,
+        minScore: Double = 0.0,
+        minSizeRatio: Double = 0.0
+    ) -> [DetectedFace] {
         let width = CGFloat(cgImage.width)
         let height = CGFloat(cgImage.height)
+        guard width > 0, height > 0 else { return [] }
         let request = VNDetectFaceLandmarksRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         do {
@@ -34,10 +49,14 @@ final class FaceDetector {
         var detected: [DetectedFace] = []
         detected.reserveCapacity(results.count)
         for face in results {
+            if Double(face.confidence) < minScore { continue }
+            let bb = face.boundingBox
+            if minSizeRatio > 0.001, max(Double(bb.size.width), Double(bb.size.height)) < minSizeRatio {
+                continue
+            }
             guard let lm = face.landmarks,
                   let pts = extract5Points(from: face, landmarks: lm, imageWidth: width, imageHeight: height)
             else { continue }
-            let bb = face.boundingBox
             let topLeftRect = CGRect(
                 x: bb.origin.x * width,
                 y: (1.0 - bb.origin.y - bb.size.height) * height,
@@ -46,26 +65,46 @@ final class FaceDetector {
             )
             let contour = lm.faceContour?.pointsInImage(imageSize: CGSize(width: width, height: height))
                 .map { CGPoint(x: $0.x, y: height - $0.y) } ?? []
-            detected.append(DetectedFace(boundingBox: topLeftRect, fivePoints: pts, contour: contour))
+            detected.append(DetectedFace(
+                boundingBox: topLeftRect,
+                fivePoints: pts,
+                contour: contour,
+                confidence: face.confidence
+            ))
         }
         return detected.sorted { $0.area > $1.area }
     }
 
-    /// Filter detected faces according to the selected `FaceSelectorMode`.
-    func detectFaces(in cgImage: CGImage, mode: FaceSelectorMode) -> [DetectedFace] {
-        let all = detectAllFaces(in: cgImage)
-        guard !all.isEmpty else { return [] }
-        switch mode {
-        case .largest:
-            return [all[0]]
-        case .all:
-            return all
-        case .leftmost:
-            if let f = all.min(by: { $0.centerX < $1.centerX }) { return [f] }
-            return [all[0]]
-        case .rightmost:
-            if let f = all.max(by: { $0.centerX < $1.centerX }) { return [f] }
-            return [all[0]]
+    func sortFaces(_ faces: [DetectedFace], order: FaceSelectorOrder) -> [DetectedFace] {
+        switch order {
+        case .largeSmall: return faces.sorted { $0.area > $1.area }
+        case .smallLarge: return faces.sorted { $0.area < $1.area }
+        case .leftRight: return faces.sorted { $0.centerX < $1.centerX }
+        case .rightLeft: return faces.sorted { $0.centerX > $1.centerX }
+        case .topBottom: return faces.sorted { $0.centerY < $1.centerY }
+        case .bottomTop: return faces.sorted { $0.centerY > $1.centerY }
+        case .bestWorst: return faces.sorted { $0.confidence > $1.confidence }
+        case .worstBest: return faces.sorted { $0.confidence < $1.confidence }
+        }
+    }
+
+    /// Filter & order detected faces according to the full `PipelineConfig` detector & selector settings.
+    /// Note: `.reference` mode returns all ordered candidates so `CoreMLSwapEngine` can filter by ArcFace distance.
+    func detectFaces(in cgImage: CGImage, config: PipelineConfig) -> [DetectedFace] {
+        let filtered = detectAllFaces(
+            in: cgImage,
+            minScore: config.faceDetectorScore,
+            minSizeRatio: config.minFaceSizeRatio
+        )
+        guard !filtered.isEmpty else { return [] }
+        let ordered = sortFaces(filtered, order: config.faceSelectorOrder)
+        switch config.faceSelectorMode {
+        case .one:
+            let idx = max(0, config.faceSelectorIndex)
+            guard idx < ordered.count else { return [] }
+            return [ordered[idx]]
+        case .many, .reference:
+            return ordered
         }
     }
 
@@ -84,10 +123,16 @@ final class FaceDetector {
         missedFrames = 0
     }
 
-    /// Ultra-fast webcam face detection:
+    /// Ultra-fast webcam/video face detection:
     /// Runs Vision on a ~320px GPU-downscaled image (3-4x faster than 720p), maps normalized landmarks
-    /// back to full-resolution top-left coordinates, and applies EMA smoothing to remove micro-jitter.
-    func detectPrimaryFaceFast(in baseCI: CIImage, ciContext: CIContext) -> [CGPoint]? {
+    /// back to full-resolution top-left coordinates, and applies configurable EMA smoothing.
+    func detectPrimaryFaceFast(
+        in baseCI: CIImage,
+        ciContext: CIContext,
+        minScore: Double = 0.25,
+        minSizeRatio: Double = 0.0,
+        temporalSmoothing: Double = 0.35
+    ) -> [CGPoint]? {
         let fullW = baseCI.extent.width
         let fullH = baseCI.extent.height
         guard fullW > 0, fullH > 0 else { return nil }
@@ -108,8 +153,17 @@ final class FaceDetector {
         } catch {
             return nil
         }
-        guard let results = request.results, !results.isEmpty,
-              let face = results.max(by: {
+        guard let results = request.results, !results.isEmpty else {
+            missedFrames += 1
+            if missedFrames > 4 { smoothedPoints = nil }
+            return nil
+        }
+
+        let validResults = results.filter { obs in
+            Double(obs.confidence) >= minScore &&
+            (minSizeRatio <= 0.001 || max(Double(obs.boundingBox.width), Double(obs.boundingBox.height)) >= minSizeRatio)
+        }
+        guard let face = validResults.max(by: {
                   ($0.boundingBox.width * $0.boundingBox.height) < ($1.boundingBox.width * $1.boundingBox.height)
               }),
               let lm = face.landmarks,
@@ -121,14 +175,15 @@ final class FaceDetector {
         }
 
         missedFrames = 0
-        if let prev = smoothedPoints, prev.count == 5 {
-            // Check movement magnitude (if user moved rapidly, snap immediately without lag)
+        let smooth = min(max(temporalSmoothing, 0.0), 0.90)
+        if smooth > 0.01, let prev = smoothedPoints, prev.count == 5 {
             var maxDelta: CGFloat = 0
             for i in 0..<5 {
                 let d = hypot(rawPts[i].x - prev[i].x, rawPts[i].y - prev[i].y)
                 if d > maxDelta { maxDelta = d }
             }
-            let alpha: CGFloat = (maxDelta > fullW * 0.04) ? 0.92 : 0.65
+            let baseAlpha = CGFloat(max(0.10, 1.0 - smooth))
+            let alpha: CGFloat = (maxDelta > fullW * 0.04) ? max(baseAlpha, 0.92) : baseAlpha
             var blended: [CGPoint] = []
             blended.reserveCapacity(5)
             for i in 0..<5 {

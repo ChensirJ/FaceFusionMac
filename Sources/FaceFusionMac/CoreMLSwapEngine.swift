@@ -36,6 +36,8 @@ final class CoreMLSwapEngine {
     // Cached averaged source ArcFace raw 512-dim embedding + per-family derived embeddings
     private var rawSourceEmbedding: [Float]?
     private var sourceEmbeddings: [SwapModelFamily: MLMultiArray] = [:]
+    // Optional target reference face embedding (L2-normalized) for FaceFusion `.reference` selector mode
+    private var targetReferenceEmbedding: [Float]?
 
     // Preallocated input buffers & reusable zero-allocation RGBA scratch buffers
     private let targetInput256: MLMultiArray
@@ -374,6 +376,76 @@ final class CoreMLSwapEngine {
         return rawSourceEmbedding != nil
     }
 
+    var hasTargetReferenceFace: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return targetReferenceEmbedding != nil
+    }
+
+    /// Set the target reference face for FaceFusion's `.reference` face selector mode.
+    func setTargetReferenceImage(_ nsImage: NSImage?) -> Bool {
+        guard let nsImage,
+              let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            stateLock.lock()
+            targetReferenceEmbedding = nil
+            stateLock.unlock()
+            return false
+        }
+        stateLock.lock()
+        let arcFace = arcFaceModel
+        stateLock.unlock()
+        guard let arcFace,
+              let points = detector.detectPrimaryFace5Points(in: cgImage),
+              let raw = try? arcFaceEmbedding(for: cgImage, points: points, model: arcFace) else {
+            stateLock.lock()
+            targetReferenceEmbedding = nil
+            stateLock.unlock()
+            return false
+        }
+        let norm = Self.l2NormalizedVector(raw)
+        stateLock.lock()
+        targetReferenceEmbedding = norm
+        stateLock.unlock()
+        return true
+    }
+
+    func clearTargetReferenceImage() {
+        stateLock.lock()
+        targetReferenceEmbedding = nil
+        stateLock.unlock()
+    }
+
+    private static func l2NormalizedVector(_ v: [Float]) -> [Float] {
+        var sumSq: Float = 0
+        for x in v { sumSq += x * x }
+        let inv = 1.0 / max(sqrt(sumSq), 1e-8)
+        return v.map { $0 * inv }
+    }
+
+    private func selectFaces(in image: CGImage, config: PipelineConfig) -> [DetectedFace] {
+        let candidates = detector.detectFaces(in: image, config: config)
+        guard config.faceSelectorMode == .reference else { return candidates }
+        stateLock.lock()
+        let refEmb = targetReferenceEmbedding
+        let arcFace = arcFaceModel
+        stateLock.unlock()
+        guard let refEmb, let arcFace else {
+            return candidates.first.map { [$0] } ?? []
+        }
+        var matched: [DetectedFace] = []
+        for face in candidates {
+            guard let raw = try? arcFaceEmbedding(for: image, points: face.fivePoints, model: arcFace) else { continue }
+            let emb = Self.l2NormalizedVector(raw)
+            var dot: Float = 0
+            for i in 0..<min(emb.count, refEmb.count) { dot += emb[i] * refEmb[i] }
+            let dist = Double(1.0 - dot)
+            if dist <= config.referenceFaceDistance {
+                matched.append(face)
+            }
+        }
+        return matched
+    }
+
     // MARK: - Unified Frame & Image Pipeline
 
     func resetDetectorSmoothing() {
@@ -412,7 +484,13 @@ final class CoreMLSwapEngine {
         let H = extent.height
 
         guard config.swapEnabled,
-              let points = detector.detectPrimaryFaceFast(in: baseCI, ciContext: ciContext)
+              let points = detector.detectPrimaryFaceFast(
+                in: baseCI,
+                ciContext: ciContext,
+                minScore: config.faceDetectorScore,
+                minSizeRatio: config.minFaceSizeRatio,
+                temporalSmoothing: config.temporalSmoothing
+              )
         else {
             return (baseCI, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
         }
@@ -476,16 +554,17 @@ final class CoreMLSwapEngine {
 
         // 3. Vectorized Accelerate NCHW Float32 -> RGBA8 + optional in-place Reinhard color match
         let swappedBitmapData: Data
+        let colorStrength = Float(min(max(config.colorTransferStrength, 0.0), 1.0))
         if size == 256 {
             fillRGBAFromMultiArrayAccelerated(outArray, into: &scratchOutRGBA256, plane: plane, denorm: modelType.denormOutput)
             if config.colorTransferEnabled {
-                matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA256, tgtRGBA: scratchCropRGBA256, size: 256)
+                matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA256, tgtRGBA: scratchCropRGBA256, size: 256, strength: colorStrength)
             }
             swappedBitmapData = Data(scratchOutRGBA256)
         } else {
             fillRGBAFromMultiArrayAccelerated(outArray, into: &scratchOutRGBA128, plane: plane, denorm: modelType.denormOutput)
             if config.colorTransferEnabled {
-                matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA128, tgtRGBA: scratchCropRGBA128, size: 128)
+                matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA128, tgtRGBA: scratchCropRGBA128, size: 128, strength: colorStrength)
             }
             swappedBitmapData = Data(scratchOutRGBA128)
         }
@@ -502,14 +581,8 @@ final class CoreMLSwapEngine {
         }
         let swappedCropCI = CIImage(cgImage: swappedCG)
 
-        // 4. Build mask (+ optional FaceParser smart region mask) & GPU composite directly onto baseCI
-        var maskCI = getOvalMask(size: size, scale: config.maskScale, blur: config.maskBlur, alpha: config.swapBlend)
-        if config.useFaceParserMask, let parserModel = getAuxModel("FaceParser"),
-           let regionMaskCI = runFaceParserMask(on: cropCG, model: parserModel, outputSize: size) {
-            maskCI = maskCI.applyingFilter("CIMultiplyCompositing", parameters: [
-                kCIInputBackgroundImageKey: regionMaskCI
-            ])
-        }
+        // 4. Build mask (oval / box / FaceParser region + padding) & GPU composite directly onto baseCI
+        let maskCI = buildCompositeFaceMask(sourceCrop: cropCG, size: size, config: config)
 
         let invM = M.inverted()
         let ciTransform = flipCrop.concatenating(invM).concatenating(flipSrc)
@@ -621,7 +694,7 @@ final class CoreMLSwapEngine {
     }
 
     /// Zero-allocation in-place Reinhard color transfer directly on RGBA8 scratch buffers.
-    private func matchColorStatisticsInPlace(srcRGBA: inout [UInt8], tgtRGBA: [UInt8], size: Int) {
+    private func matchColorStatisticsInPlace(srcRGBA: inout [UInt8], tgtRGBA: [UInt8], size: Int, strength: Float = 0.65) {
         let plane = size * size
         let cx = Float(size) * 0.5
         let cy = Float(size) * 0.52
@@ -666,7 +739,6 @@ final class CoreMLSwapEngine {
             }
         }
 
-        let strength: Float = 0.65
         let scaleR = 1.0 + strength * (min(max(sqrt(tVar.0 / max(sVar.0, 1.0)), 0.7), 1.35) - 1.0)
         let scaleG = 1.0 + strength * (min(max(sqrt(tVar.1 / max(sVar.1, 1.0)), 0.7), 1.35) - 1.0)
         let scaleB = 1.0 + strength * (min(max(sqrt(tVar.2 / max(sVar.2, 1.0)), 0.7), 1.35) - 1.0)
@@ -726,7 +798,7 @@ final class CoreMLSwapEngine {
         let needsFaces = config.swapEnabled || config.enhancerModel != .none ||
             config.lipSyncEnabled || config.ageModifierEnabled ||
             config.hasActiveFaceEditorOffsets || config.debuggerEnabled
-        let faces = needsFaces ? detector.detectFaces(in: currentCG, mode: config.faceSelector) : []
+        let faces = needsFaces ? selectFaces(in: currentCG, config: config) : []
 
         // Stage 1: Face Swapper (supports multiple faces)
         if config.swapEnabled, !faces.isEmpty {
@@ -836,17 +908,17 @@ final class CoreMLSwapEngine {
             }
         }
 
-        // Stage 8: Frame Enhancer (RealESRGAN 2x tiled super-resolution)
+        // Stage 8: Frame Enhancer (RealESRGAN 2x tiled super-resolution + configurable blend)
         if let upPkg = config.frameEnhancerModel.packageName,
            let upModel = getAuxModel(upPkg) {
-            if let upscaled = applyFrameEnhancer(to: currentCG, model: upModel) {
+            if let upscaled = applyFrameEnhancer(to: currentCG, model: upModel, blend: config.frameEnhancerBlend) {
                 currentCG = upscaled
             }
         }
 
         // Stage 9: Face Debugger Overlay
         if config.debuggerEnabled, !faces.isEmpty {
-            if let debugged = drawFaceDebuggerOverlay(on: currentCG, faces: faces) {
+            if let debugged = drawFaceDebuggerOverlay(on: currentCG, faces: faces, config: config) {
                 currentCG = debugged
             }
         }
@@ -1097,30 +1169,36 @@ final class CoreMLSwapEngine {
             smoothedContour = nil
         }
 
-        private func smoothPoints(_ raw: [CGPoint], previous: [CGPoint]?, faceWidth: CGFloat) -> [CGPoint] {
-            guard let prev = previous, prev.count == raw.count else { return raw }
+        private func smoothPoints(_ raw: [CGPoint], previous: [CGPoint]?, faceWidth: CGFloat, smoothing: Double) -> [CGPoint] {
+            let s = min(max(smoothing, 0.0), 0.90)
+            guard s > 0.01, let prev = previous, prev.count == raw.count else { return raw }
             var maxDelta: CGFloat = 0
             for i in 0..<raw.count {
                 let d = hypot(raw[i].x - prev[i].x, raw[i].y - prev[i].y)
                 if d > maxDelta { maxDelta = d }
             }
             // Snap immediately on scene cut or fast head turn to avoid lag
-            let alpha: CGFloat = (maxDelta > faceWidth * 0.14) ? 1.0 : ((maxDelta > faceWidth * 0.04) ? 0.85 : 0.65)
+            let baseAlpha = CGFloat(max(0.10, 1.0 - s))
+            let alpha: CGFloat = (maxDelta > faceWidth * 0.14) ? 1.0 : ((maxDelta > faceWidth * 0.04) ? max(baseAlpha, 0.85) : baseAlpha)
             return zip(prev, raw).map { p, r in
                 CGPoint(x: p.x * (1 - alpha) + r.x * alpha, y: p.y * (1 - alpha) + r.y * alpha)
             }
         }
 
         func processFrame(_ target: CGImage, settings: PipelineConfig) -> CGImage {
-            guard let rawFace = engine.detector.detectAllFaces(in: target).first,
+            guard let rawFace = engine.detector.detectAllFaces(
+                    in: target,
+                    minScore: settings.faceDetectorScore,
+                    minSizeRatio: settings.minFaceSizeRatio
+                  ).first,
                   rawFace.contour.count == 17 else {
                 resetSmoothing()
                 return target
             }
 
             let faceWidth = max(rawFace.boundingBox.width, 1.0)
-            let fivePoints = smoothPoints(rawFace.fivePoints, previous: smoothedFivePoints, faceWidth: faceWidth)
-            let contour = smoothPoints(rawFace.contour, previous: smoothedContour, faceWidth: faceWidth)
+            let fivePoints = smoothPoints(rawFace.fivePoints, previous: smoothedFivePoints, faceWidth: faceWidth, smoothing: settings.temporalSmoothing)
+            let contour = smoothPoints(rawFace.contour, previous: smoothedContour, faceWidth: faceWidth, smoothing: settings.temporalSmoothing)
             smoothedFivePoints = fivePoints
             smoothedContour = contour
 
@@ -1144,6 +1222,8 @@ final class CoreMLSwapEngine {
 
             var frameSwapConfig = swapConfig
             frameSwapConfig.colorTransferEnabled = settings.colorTransferEnabled
+            frameSwapConfig.colorTransferStrength = settings.colorTransferStrength
+            frameSwapConfig.swapPixelBoost = settings.swapPixelBoost
 
             guard !region.isEmpty,
                   let crop = engine.warpCGImage(target, transform: transform, outputSize: size),
@@ -1152,7 +1232,8 @@ final class CoreMLSwapEngine {
                     model: parser,
                     outputSize: size,
                     blurRadius: 0,
-                    selection: (includeEyewear && !settings.useFaceParserMask) ? .faceAndEyewear : .face
+                    selection: (includeEyewear && !settings.useFaceParserMask) ? .faceAndEyewear : .face,
+                    customRegions: settings.useFaceParserMask ? settings.maskRegions : nil
                   ),
                   let patch = engine.renderFaceSwapCrop(
                     from: target,
@@ -1614,6 +1695,14 @@ final class CoreMLSwapEngine {
 
         private var driver: LivePortraitDriverSession?
         private var isInitialized = false
+        private var prevThumbRGB: [UInt8]?
+        private var anchorFaceWidth: CGFloat = 0
+        private var anchorFaceCenter: CGPoint = .zero
+        private var smoothedFaceBox: CGRect?
+        private var framesSinceLastAnchor: Int = 0
+        private var consecutiveNoFaceFrames: Int = 0
+        private var pendingReanchor: Bool = false
+        private var shotIndex: Int = 0
 
         fileprivate init(
             engine: CoreMLSwapEngine,
@@ -1642,28 +1731,77 @@ final class CoreMLSwapEngine {
         func close() {
             driver?.close()
             driver = nil
+            HeadGeneration.releaseSharedSessionIfIdle()
         }
 
-        private func buildAnchor(from firstFrame: CGImage, targetFace: DetectedFace, settings: PipelineConfig) throws -> CGImage {
-            // Verify LivePortrait ONNX models exist before spending time on FLUX.2 anchor generation.
-            _ = try LivePortraitDriverSession.resolveModelDirectory(language: language)
+        private static func thumbnailRGB(of image: CGImage) -> [UInt8]? {
+            let w = 32
+            let h = 18
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else { return nil }
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            var rgb = [UInt8](repeating: 0, count: w * h * 3)
+            for i in 0..<(w * h) {
+                rgb[i * 3] = rgba[i * 4]
+                rgb[i * 3 + 1] = rgba[i * 4 + 1]
+                rgb[i * 3 + 2] = rgba[i * 4 + 2]
+            }
+            return rgb
+        }
 
-            phaseChanged?(language.t(
-                "Generating anchor replacement head on 1st frame…",
-                "正在对首帧执行 FLUX.2 换头（仅需生成 1 次）…"
-            ))
-            // Use 6-step HD quality for the single anchor frame when removing eyeglasses.
-            let anchorPreset: HeadSwapQualityPreset = removeTargetEyewear ? .quality : preset
+        private static func meanAbsDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+            guard a.count == b.count, !a.isEmpty else { return 0 }
+            var sum: Int = 0
+            for i in 0..<a.count {
+                sum += abs(Int(a[i]) - Int(b[i]))
+            }
+            return Double(sum) / (Double(a.count) * 255.0)
+        }
+
+        private func buildAnchor(from frame: CGImage, targetFace: DetectedFace, settings: PipelineConfig) throws -> CGImage {
+            if driver == nil {
+                _ = try LivePortraitDriverSession.resolveModelDirectory(language: language)
+            }
+            shotIndex += 1
+            let isFirst = (shotIndex == 1)
+            phaseChanged?(isFirst
+                ? language.t("Generating anchor head for Shot #1…", "正在生成第 1 个镜头的 FLUX.2 换头锚点…")
+                : language.t("Scene cut detected · Re-anchoring head for Shot #\(shotIndex)…", "检测到转场/切镜 · 正在为第 \(shotIndex) 个镜头重建换头锚点…")
+            )
+
+            // Only bump to 6-step HD quality when the TARGET frame actually wears eyeglasses!
+            // Saves ~45% FLUX.2 anchor generation time on non-glasses shots with zero quality loss.
+            let targetHasEyewear: Bool
+            if removeTargetEyewear {
+                engine.inferenceLock.lock()
+                let tgtTransform = estimateSimilarityTransform(
+                    from: targetFace.fivePoints,
+                    to: WarpTemplate.scaled(WarpTemplate.ffhq512, size: 512)
+                )
+                targetHasEyewear = engine.warpCGImage(frame, transform: tgtTransform, outputSize: 512)
+                    .flatMap { engine.runFaceParserMask(on: $0, model: parser, outputSize: 512, blurRadius: 0, selection: .eyewear) }
+                    .map { engine.maskHasEyewear($0) } ?? false
+                engine.inferenceLock.unlock()
+            } else {
+                targetHasEyewear = false
+            }
+            let effectiveRemoveEyewear = removeTargetEyewear && targetHasEyewear
+            let anchorPreset: HeadSwapQualityPreset = effectiveRemoveEyewear ? .quality : preset
             let generated = try HeadGeneration.render(
-                target: firstFrame,
+                target: frame,
                 reference: preparedReference,
                 language: language,
-                removeTargetEyewear: removeTargetEyewear,
+                removeTargetEyewear: effectiveRemoveEyewear,
                 preset: anchorPreset
             )
             guard let generatedFace = engine.detector.detectAllFaces(in: generated).first else {
                 throw NSError(domain: "FaceFusionMac.FastDrivenHead", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: language.t("No face detected in generated anchor head.", "首帧换头结果未检测到人脸。")
+                    NSLocalizedDescriptionKey: language.t("No face detected in generated anchor head.", "镜头换头锚点结果未检测到人脸。")
                 ])
             }
 
@@ -1671,7 +1809,7 @@ final class CoreMLSwapEngine {
             do {
                 engine.inferenceLock.lock()
                 defer { engine.inferenceLock.unlock() }
-                let background = CIImage(cgImage: firstFrame)
+                let background = CIImage(cgImage: frame)
                 let bounds = background.extent
                 let generatedImage = CIImage(cgImage: generated)
                 let scale = CGAffineTransform(
@@ -1679,14 +1817,14 @@ final class CoreMLSwapEngine {
                     y: bounds.height / generatedImage.extent.height
                 )
                 guard let matte = engine.buildHeadCompositeMatte(
-                    target: firstFrame,
+                    target: frame,
                     targetFace: targetFace,
                     generated: generated,
                     generatedFace: generatedFace,
                     parser: parser
                 ) else {
                     throw NSError(domain: "FaceFusionMac.FastDrivenHead", code: 2, userInfo: [
-                        NSLocalizedDescriptionKey: language.t("Could not segment anchor replacement head.", "无法分割首帧替换头部。")
+                        NSLocalizedDescriptionKey: language.t("Could not segment anchor replacement head.", "无法分割换头锚点头部。")
                     ])
                 }
                 let blended = generatedImage.transformed(by: scale)
@@ -1696,10 +1834,10 @@ final class CoreMLSwapEngine {
                     ])
                 guard let compImg = engine.ciContext.createCGImage(
                     blended, from: bounds, format: .RGBA8,
-                    colorSpace: firstFrame.colorSpace ?? engine.srgbColorSpace
+                    colorSpace: frame.colorSpace ?? engine.srgbColorSpace
                 ) else {
                     throw NSError(domain: "FaceFusionMac.FastDrivenHead", code: 3, userInfo: [
-                        NSLocalizedDescriptionKey: language.t("Could not rasterize anchor head.", "无法光栅化首帧换头结果。")
+                        NSLocalizedDescriptionKey: language.t("Could not rasterize anchor head.", "无法光栅化换头锚点结果。")
                     ])
                 }
                 composited = compImg
@@ -1709,35 +1847,173 @@ final class CoreMLSwapEngine {
                 in: composited, using: reference, language: language, settings: settings
             )) ?? composited
 
-            // Free FLUX.2 worker memory if idle before starting LivePortrait so unified memory stays low
-            // without interrupting a concurrent Photo Studio head-swap request.
-            HeadGeneration.releaseSharedSessionIfIdle()
+            // Only release FLUX.2 immediately if auto re-anchor is disabled; otherwise keep it warm for instant scene cuts!
+            if !settings.headSwapAutoReanchorOnCut {
+                HeadGeneration.releaseSharedSessionIfIdle()
+            }
 
-            phaseChanged?(language.t(
-                "Initializing LivePortrait 3D neural driver…",
-                "首帧换头完成 · 正在启动 LivePortrait 3D 神经驱动…"
-            ))
-            let lp = try LivePortraitDriverSession(language: language)
-            try lp.setAnchor(sourceHead: refined, drivingAnchor: firstFrame, faceBox: targetFace.boundingBox)
-            self.driver = lp
+            let lp: LivePortraitDriverSession
+            if let existing = self.driver {
+                lp = existing
+            } else {
+                phaseChanged?(language.t(
+                    "Initializing LivePortrait 3D neural driver…",
+                    "首帧换头完成 · 正在启动 LivePortrait 3D 神经驱动…"
+                ))
+                lp = try LivePortraitDriverSession(language: language)
+                self.driver = lp
+            }
+
+            try lp.setAnchor(sourceHead: refined, drivingAnchor: frame, faceBox: targetFace.boundingBox)
             self.isInitialized = true
+            self.anchorFaceWidth = max(targetFace.boundingBox.width, 1.0)
+            self.anchorFaceCenter = CGPoint(x: targetFace.boundingBox.midX, y: targetFace.boundingBox.midY)
+            self.smoothedFaceBox = targetFace.boundingBox
+            self.framesSinceLastAnchor = 0
+            self.pendingReanchor = false
 
             phaseChanged?(language.t(
-                "LivePortrait driving active (512px neural expression & pose)…",
-                "LivePortrait 驱动运行中（512px 表情、口型与 3D 姿态驱动）…"
+                "LivePortrait driving active (Shot #\(shotIndex) · dynamic tracking)…",
+                "LivePortrait 驱动运行中（镜头 #\(shotIndex) · 动态追踪原视频背景）…"
             ))
             return refined
         }
 
-        func processFrame(_ target: CGImage, settings: PipelineConfig) throws -> CGImage {
-            if !isInitialized {
-                guard let targetFace = engine.detector.detectAllFaces(in: target).first else {
-                    return target
-                }
-                return try buildAnchor(from: target, targetFace: targetFace, settings: settings)
+        private func smoothBox(_ raw: CGRect, smoothing: Double) -> CGRect {
+            guard let prev = smoothedFaceBox else { return raw }
+            let s = min(max(smoothing, 0.0), 0.85)
+            guard s > 0.01 else { return raw }
+            let dx = hypot(raw.midX - prev.midX, raw.midY - prev.midY)
+            let baseAlpha = CGFloat(max(0.15, 1.0 - s))
+            let alpha: CGFloat = (dx > raw.width * 0.12) ? max(baseAlpha, 0.85) : baseAlpha
+            return CGRect(
+                x: prev.origin.x * (1 - alpha) + raw.origin.x * alpha,
+                y: prev.origin.y * (1 - alpha) + raw.origin.y * alpha,
+                width: prev.width * (1 - alpha) + raw.width * alpha,
+                height: prev.height * (1 - alpha) + raw.height * alpha
+            )
+        }
+
+        private func compositeDrivenPatch(_ patch256: CGImage, cropRect: CGRect, onto target: CGImage) -> CGImage {
+            engine.inferenceLock.lock()
+            defer { engine.inferenceLock.unlock() }
+
+            let imgW = CGFloat(target.width)
+            let imgH = CGFloat(target.height)
+            let bounds = CGRect(x: 0, y: 0, width: imgW, height: imgH)
+            let bgCI = CIImage(cgImage: target)
+
+            // Build head segmentation mask on the 256×256 driven patch (head+hair+face) intersected with soft border fade,
+            // so the live moving background outside the head is 100% preserved!
+            let mask256: CIImage
+            if let headMask = engine.runFaceParserMask(
+                on: patch256,
+                model: parser,
+                outputSize: 256,
+                blurRadius: 6.0,
+                selection: .head
+            ) {
+                let borderFade = engine.makeFeatheredBoxMask(
+                    size: 256, blur: 0.16, topPct: 4, rightPct: 4, bottomPct: 4, leftPct: 4, maxAlpha: 1.0
+                )
+                mask256 = headMask.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: borderFade
+                ])
+            } else {
+                mask256 = engine.getOvalMask(size: 256, scale: 1.05, blur: 0.30, alpha: 1.0)
             }
+
+            // Map 256×256 patch & mask from top-left cropRect into CoreImage bottom-left coordinates
+            let sx = cropRect.width / 256.0
+            let sy = cropRect.height / 256.0
+            let ciOriginX = cropRect.minX
+            let ciOriginY = imgH - cropRect.maxY
+            let placement = CGAffineTransform(scaleX: sx, y: sy)
+                .concatenating(CGAffineTransform(translationX: ciOriginX, y: ciOriginY))
+
+            let placedPatch = CIImage(cgImage: patch256).transformed(by: placement)
+            let placedMask = mask256.transformed(by: placement)
+                .composited(over: CIImage(color: .black).cropped(to: bounds))
+                .cropped(to: bounds)
+
+            let blended = placedPatch.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputBackgroundImageKey: bgCI,
+                kCIInputMaskImageKey: placedMask
+            ]).cropped(to: bounds)
+
+            return engine.ciContext.createCGImage(
+                blended,
+                from: bounds,
+                format: .RGBA8,
+                colorSpace: target.colorSpace ?? engine.srgbColorSpace
+            ) ?? target
+        }
+
+        func processFrame(_ target: CGImage, settings: PipelineConfig) throws -> CGImage {
+            // 1. Instant scene-cut detection via 32×18 RGB thumbnail MAD (<0.1ms)
+            if let thumb = Self.thumbnailRGB(of: target) {
+                if let prev = prevThumbRGB, isInitialized, settings.headSwapAutoReanchorOnCut {
+                    let mad = Self.meanAbsDiff(prev, thumb)
+                    if mad >= settings.headSwapSceneCutThreshold {
+                        pendingReanchor = true
+                        smoothedFaceBox = nil
+                    }
+                }
+                prevThumbRGB = thumb
+            }
+
+            // 2. Detect face on current frame (respects detector score & min size settings)
+            guard let targetFace = engine.detector.detectAllFaces(
+                in: target,
+                minScore: settings.faceDetectorScore,
+                minSizeRatio: settings.minFaceSizeRatio
+            ).first else {
+                consecutiveNoFaceFrames += 1
+                smoothedFaceBox = nil
+                return target
+            }
+
+            let curWidth = max(targetFace.boundingBox.width, 1.0)
+            let curCenter = CGPoint(x: targetFace.boundingBox.midX, y: targetFace.boundingBox.midY)
+            let wasAbsentLong = (consecutiveNoFaceFrames >= 8)
+            consecutiveNoFaceFrames = 0
+
+            // 3. Decide whether to build or rebuild FLUX.2 head anchor for this shot
+            var needsAnchor = !isInitialized
+            if !needsAnchor && settings.headSwapAutoReanchorOnCut && framesSinceLastAnchor >= 12 {
+                let scaleJump = anchorFaceWidth > 1.0 && abs(curWidth - anchorFaceWidth) / anchorFaceWidth > 0.38
+                let returnShift = wasAbsentLong && anchorFaceWidth > 1.0 && (
+                    abs(curWidth - anchorFaceWidth) / anchorFaceWidth > 0.22 ||
+                    hypot(curCenter.x - anchorFaceCenter.x, curCenter.y - anchorFaceCenter.y) > CGFloat(target.width) * 0.28
+                )
+                if pendingReanchor || scaleJump || returnShift {
+                    needsAnchor = true
+                }
+            }
+
+            if needsAnchor {
+                do {
+                    return try buildAnchor(from: target, targetFace: targetFace, settings: settings)
+                } catch {
+                    // If a mid-transition blurry frame fails re-anchor, keep pending and fall back cleanly to original frame
+                    if isInitialized {
+                        pendingReanchor = true
+                        return target
+                    }
+                    throw error
+                }
+            }
+
+            framesSinceLastAnchor += 1
             guard let driver else { return target }
-            return try driver.driveFrame(target)
+
+            let trackedBox = smoothBox(targetFace.boundingBox, smoothing: settings.temporalSmoothing)
+            smoothedFaceBox = trackedBox
+
+            guard let driven = try driver.driveFramePatch(target, faceBox: trackedBox) else {
+                return target
+            }
+            return compositeDrivenPatch(driven.patch, cropRect: driven.cropRect, onto: target)
         }
     }
 
@@ -1895,9 +2171,9 @@ final class CoreMLSwapEngine {
                           "请使用两张脸部轮廓清晰可见的照片。")
         }
 
-        var config = PipelineConfig(colorTransferEnabled: true)
-        if let settings {
-            config.colorTransferEnabled = settings.colorTransferEnabled
+        var config = settings ?? PipelineConfig(colorTransferEnabled: true)
+        if settings == nil {
+            config.colorTransferEnabled = true
         }
         try ensurePipelineModelsLoaded(for: config)
         try ensureAuxModelLoaded("FaceParser")
@@ -1927,8 +2203,11 @@ final class CoreMLSwapEngine {
             .map { !maskHasEyewear($0) } ?? false
         guard !region.isEmpty,
               let crop = warpCGImage(target, transform: transform, outputSize: size),
-              let faceMask = runFaceParserMask(on: crop, model: parser, outputSize: size, blurRadius: 0,
-                selection: includeEyewear && settings?.useFaceParserMask != true ? .faceAndEyewear : .face),
+              let faceMask = runFaceParserMask(
+                on: crop, model: parser, outputSize: size, blurRadius: 0,
+                selection: includeEyewear && settings?.useFaceParserMask != true ? .faceAndEyewear : .face,
+                customRegions: (settings?.useFaceParserMask == true) ? settings?.maskRegions : nil
+              ),
               let patch = renderFaceSwapCrop(from: target, face: targetFace, model: swapper,
                                              embedding: embedding, config: config) else {
             throw failure("Could not swap this face.", "这张照片中的人脸无法完成替换。")
@@ -1990,15 +2269,108 @@ final class CoreMLSwapEngine {
         guard let patch = renderFaceSwapCrop(from: baseCG, face: face, model: model,
                                              embedding: embedding, config: config) else { return nil }
         let size = patch.result.width
-        var maskCI = getOvalMask(size: size, scale: config.maskScale, blur: config.maskBlur, alpha: config.swapBlend)
-        if config.useFaceParserMask, let parserModel = getAuxModel("FaceParser"),
-           let regionMaskCI = runFaceParserMask(on: patch.source, model: parserModel, outputSize: size) {
-            maskCI = maskCI.applyingFilter("CIMultiplyCompositing", parameters: [
-                kCIInputBackgroundImageKey: regionMaskCI
-            ])
-        }
+        let maskCI = buildCompositeFaceMask(sourceCrop: patch.source, size: size, config: config)
         return compositeCropBack(swappedCG: patch.result, maskCI: maskCI, onto: baseCG,
                                  transformM: patch.transform, cropSize: size)
+    }
+
+    private func buildCompositeFaceMask(sourceCrop: CGImage, size: Int, config: PipelineConfig) -> CIImage {
+        let activeTypes: Set<FaceMaskType> = config.maskTypes.isEmpty ? [.oval] : config.maskTypes
+        let hasPadding = config.hasCustomMaskPadding
+        var combined: CIImage? = nil
+
+        if activeTypes.contains(.oval) {
+            combined = getOvalMask(size: size, scale: config.maskScale, blur: config.maskBlur, alpha: config.swapBlend)
+        }
+        if activeTypes.contains(.box) || hasPadding {
+            let boxAlpha = (combined == nil) ? config.swapBlend : 1.0
+            let boxCI = makeFeatheredBoxMask(
+                size: size,
+                blur: config.maskBlur,
+                topPct: config.maskPaddingTop,
+                rightPct: config.maskPaddingRight,
+                bottomPct: config.maskPaddingBottom,
+                leftPct: config.maskPaddingLeft,
+                maxAlpha: boxAlpha
+            )
+            if let existing = combined {
+                combined = existing.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: boxCI
+                ])
+            } else {
+                combined = boxCI
+            }
+        }
+        if activeTypes.contains(.region), let parserModel = getAuxModel("FaceParser"),
+           let regionMaskCI = runFaceParserMask(
+            on: sourceCrop,
+            model: parserModel,
+            outputSize: size,
+            blurRadius: max(1.0, config.maskBlur * 14.0),
+            selection: .face,
+            customRegions: config.maskRegions
+           ) {
+            if let existing = combined {
+                combined = existing.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: regionMaskCI
+                ])
+            } else {
+                let blend = config.swapBlend
+                combined = regionMaskCI.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: blend, y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: blend, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: blend, w: 0)
+                ])
+            }
+        }
+        return combined ?? getOvalMask(size: size, scale: config.maskScale, blur: config.maskBlur, alpha: config.swapBlend)
+    }
+
+    private func makeFeatheredBoxMask(
+        size: Int,
+        blur: Double,
+        topPct: Int,
+        rightPct: Int,
+        bottomPct: Int,
+        leftPct: Int,
+        maxAlpha: Double
+    ) -> CIImage {
+        let s = Double(size)
+        let padTop = s * min(max(Double(topPct) / 100.0, 0.0), 0.45)
+        let padBottom = s * min(max(Double(bottomPct) / 100.0, 0.0), 0.45)
+        let padLeft = s * min(max(Double(leftPct) / 100.0, 0.0), 0.45)
+        let padRight = s * min(max(Double(rightPct) / 100.0, 0.0), 0.45)
+        let blurPx = max(2.0, s * 0.5 * min(max(blur, 0.02), 0.8))
+        let clampedMax = min(max(maxAlpha, 0.0), 1.0)
+
+        let x0 = padLeft
+        let x1 = s - padRight
+        let y0 = padTop
+        let y1 = s - padBottom
+
+        var bytes = [UInt8](repeating: 0, count: size * size)
+        for y in 0..<size {
+            let fy = Double(y)
+            let dy = min(fy - y0, y1 - fy)
+            if dy <= 0 { continue }
+            let ay = dy >= blurPx ? 1.0 : 0.5 * (1.0 - cos(Double.pi * (dy / blurPx)))
+            for x in 0..<size {
+                let fx = Double(x)
+                let dx = min(fx - x0, x1 - fx)
+                if dx <= 0 { continue }
+                let ax = dx >= blurPx ? 1.0 : 0.5 * (1.0 - cos(Double.pi * (dx / blurPx)))
+                bytes[y * size + x] = UInt8(clampedMax * min(ax, ay) * 255.0)
+            }
+        }
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        let provider = CGDataProvider(data: Data(bytes) as CFData)!
+        let cg = CGImage(
+            width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 8,
+            bytesPerRow: size, space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )!
+        return CIImage(cgImage: cg)
     }
 
     private func renderFaceSwapCrop(
@@ -2006,7 +2378,81 @@ final class CoreMLSwapEngine {
         embedding: MLMultiArray, config: PipelineConfig
     ) -> (source: CGImage, result: CGImage, transform: CGAffineTransform)? {
         let modelType = config.swapModel
-        let size = modelType.inputSize
+        let modelSize = modelType.inputSize
+        let colorStrength = Float(min(max(config.colorTransferStrength, 0.0), 1.0))
+
+        // FaceFusion Pixel Boost (2x2 pixel-unshuffle -> 4x swapper inference -> pixel-shuffle back to 512x512)
+        if config.swapPixelBoost == .x512 && modelSize == 256 {
+            let boostSize = 512
+            let dstPts = WarpTemplate.scaled(modelType.warpTemplate, size: CGFloat(boostSize))
+            let M = estimateSimilarityTransform(from: face.fivePoints, to: dstPts)
+            guard let crop512 = warpCGImage(baseCG, transform: M, outputSize: boostSize) else { return nil }
+
+            var fullRGBA = [UInt8](repeating: 0, count: boostSize * boostSize * 4)
+            drawCGImageToRGBA(crop512, into: &fullRGBA, size: boostSize)
+            var outFullRGBA = [UInt8](repeating: 255, count: boostSize * boostSize * 4)
+
+            let plane = modelSize * modelSize
+            for dy in 0..<2 {
+                for dx in 0..<2 {
+                    // Implode (pixel-unshuffle) stride-2 sub-image into scratchCropRGBA256
+                    for y in 0..<modelSize {
+                        let sy = y * 2 + dy
+                        for x in 0..<modelSize {
+                            let sx = x * 2 + dx
+                            let sIdx = (sy * boostSize + sx) * 4
+                            let dIdx = (y * modelSize + x) * 4
+                            scratchCropRGBA256[dIdx]     = fullRGBA[sIdx]
+                            scratchCropRGBA256[dIdx + 1] = fullRGBA[sIdx + 1]
+                            scratchCropRGBA256[dIdx + 2] = fullRGBA[sIdx + 2]
+                            scratchCropRGBA256[dIdx + 3] = 255
+                        }
+                    }
+                    fillTargetInputAccelerated(
+                        rgba: scratchCropRGBA256,
+                        into: targetInput256,
+                        plane: plane,
+                        mean: modelType.inputMean,
+                        std: modelType.inputStd
+                    )
+                    guard let outFeature = try? model.prediction(
+                        from: MLDictionaryFeatureProvider(dictionary: [
+                            "target": targetInput256,
+                            "source": embedding
+                        ])
+                    ), let outArray = outFeature.featureValue(for: "output")?.multiArrayValue else {
+                        return nil
+                    }
+                    fillRGBAFromMultiArrayAccelerated(outArray, into: &scratchOutRGBA256, plane: plane, denorm: modelType.denormOutput)
+                    if config.colorTransferEnabled {
+                        matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA256, tgtRGBA: scratchCropRGBA256, size: modelSize, strength: colorStrength)
+                    }
+                    // Explode (pixel-shuffle) back into 512x512 output
+                    for y in 0..<modelSize {
+                        let sy = y * 2 + dy
+                        for x in 0..<modelSize {
+                            let sx = x * 2 + dx
+                            let sIdx = (y * modelSize + x) * 4
+                            let dIdx = (sy * boostSize + sx) * 4
+                            outFullRGBA[dIdx]     = scratchOutRGBA256[sIdx]
+                            outFullRGBA[dIdx + 1] = scratchOutRGBA256[sIdx + 1]
+                            outFullRGBA[dIdx + 2] = scratchOutRGBA256[sIdx + 2]
+                            outFullRGBA[dIdx + 3] = 255
+                        }
+                    }
+                }
+            }
+            guard let provider = CGDataProvider(data: Data(outFullRGBA) as CFData),
+                  let swapped512 = CGImage(
+                    width: boostSize, height: boostSize, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: boostSize * 4, space: srgbColorSpace,
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+                  ) else { return nil }
+            return (source: crop512, result: swapped512, transform: M)
+        }
+
+        let size = modelSize
         let sizeF = CGFloat(size)
 
         let dstPts = WarpTemplate.scaled(modelType.warpTemplate, size: sizeF)
@@ -2037,13 +2483,13 @@ final class CoreMLSwapEngine {
         if size == 256 {
             fillRGBAFromMultiArrayAccelerated(outArray, into: &scratchOutRGBA256, plane: plane, denorm: modelType.denormOutput)
             if config.colorTransferEnabled {
-                matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA256, tgtRGBA: scratchCropRGBA256, size: 256)
+                matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA256, tgtRGBA: scratchCropRGBA256, size: 256, strength: colorStrength)
             }
             swappedData = Data(scratchOutRGBA256)
         } else {
             fillRGBAFromMultiArrayAccelerated(outArray, into: &scratchOutRGBA128, plane: plane, denorm: modelType.denormOutput)
             if config.colorTransferEnabled {
-                matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA128, tgtRGBA: scratchCropRGBA128, size: 128)
+                matchColorStatisticsInPlace(srcRGBA: &scratchOutRGBA128, tgtRGBA: scratchCropRGBA128, size: 128, strength: colorStrength)
             }
             swappedData = Data(scratchOutRGBA128)
         }
@@ -2100,7 +2546,8 @@ final class CoreMLSwapEngine {
 
     private func runFaceParserMask(
         on cropCG: CGImage, model: MLModel, outputSize: Int,
-        blurRadius: Double = 4, selection: FaceMaskSelection = .face, headSeed: CGPoint? = nil
+        blurRadius: Double = 4, selection: FaceMaskSelection = .face, headSeed: CGPoint? = nil,
+        customRegions: Set<FaceMaskRegion>? = nil
     ) -> CIImage? {
         let pSize = 512
         guard let resized = resizeCGImage(cropCG, width: pSize, height: pSize) else { return nil }
@@ -2122,7 +2569,15 @@ final class CoreMLSwapEngine {
         let ptr = logits.dataPointer.assumingMemoryBound(to: Float.self)
         var maskBytes = [UInt8](repeating: 0, count: plane)
 
-        // Face classes: 1=skin, 2,3=brows, 4,5=eyes, 10=nose, 11,12,13=mouth/lips (exclude 0=bg, 6=glasses, 17=hair!)
+        var allowedClasses = [Bool](repeating: false, count: 19)
+        if let customRegions, !customRegions.isEmpty {
+            for r in customRegions {
+                let idx = r.classIndex
+                if idx >= 0 && idx < 19 { allowedClasses[idx] = true }
+            }
+        }
+
+        // Face classes: 1=skin, 2,3=brows, 4,5=eyes, 6=glasses, 10=nose, 11,12,13=mouth/lips, 14=neck, 17=hair
         for i in 0..<plane {
             var bestClass = 0
             var bestVal = ptr[i]
@@ -2133,14 +2588,18 @@ final class CoreMLSwapEngine {
                     bestClass = c
                 }
             }
-            let skinAndFeatures = (1...5).contains(bestClass) || (10...13).contains(bestClass)
-            let eyewear = bestClass == 6
             let selected: Bool
-            switch selection {
-            case .face: selected = skinAndFeatures
-            case .faceAndEyewear: selected = skinAndFeatures || eyewear
-            case .eyewear: selected = eyewear
-            case .head: selected = (1...13).contains(bestClass) || bestClass == 17 || bestClass == 18
+            if customRegions != nil && !(customRegions?.isEmpty ?? true) {
+                selected = allowedClasses[bestClass]
+            } else {
+                let skinAndFeatures = (1...5).contains(bestClass) || (10...13).contains(bestClass)
+                let eyewear = bestClass == 6
+                switch selection {
+                case .face: selected = skinAndFeatures
+                case .faceAndEyewear: selected = skinAndFeatures || eyewear
+                case .eyewear: selected = eyewear
+                case .head: selected = (1...13).contains(bestClass) || bestClass == 17 || bestClass == 18
+                }
             }
             if selected {
                 maskBytes[i] = 255
@@ -2292,7 +2751,7 @@ final class CoreMLSwapEngine {
 
     // MARK: - Stage 4: Frame Enhancer (RealESRGAN 2x Tiled Super-Resolution)
 
-    private func applyFrameEnhancer(to baseCG: CGImage, model: MLModel) -> CGImage? {
+    private func applyFrameEnhancer(to baseCG: CGImage, model: MLModel, blend: Double = 1.0) -> CGImage? {
         let tile = 256
         let scale = 2
         let outTile = tile * scale
@@ -2349,12 +2808,24 @@ final class CoreMLSwapEngine {
                 outCtx.draw(upTile, in: dstRect)
             }
         }
-        return outCtx.makeImage()
+        guard let upscaled = outCtx.makeImage() else { return nil }
+        let clampedBlend = min(max(blend, 0.0), 1.0)
+        if clampedBlend >= 0.99 { return upscaled }
+
+        let baseScaled = CIImage(cgImage: baseCG)
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(scale), y: CGFloat(scale)))
+        let upCI = CIImage(cgImage: upscaled)
+        let dissolved = baseScaled.applyingFilter("CIDissolveTransition", parameters: [
+            kCIInputTargetImageKey: upCI,
+            kCIInputTimeKey: clampedBlend
+        ]).cropped(to: upCI.extent)
+        return ciContext.createCGImage(dissolved, from: upCI.extent) ?? upscaled
     }
 
     // MARK: - Stage 5: Face Debugger Overlay
 
-    private func drawFaceDebuggerOverlay(on baseCG: CGImage, faces: [DetectedFace]) -> CGImage? {
+    private func drawFaceDebuggerOverlay(on baseCG: CGImage, faces: [DetectedFace], config: PipelineConfig) -> CGImage? {
+        let items = config.debuggerItems.isEmpty ? FaceDebuggerItem.defaultItems : config.debuggerItems
         let w = baseCG.width
         let h = baseCG.height
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -2373,19 +2844,71 @@ final class CoreMLSwapEngine {
         let lineWidth = max(2.0, CGFloat(w) / 400.0)
         let dotR = max(3.5, CGFloat(w) / 220.0)
 
-        for face in faces {
-            // Convert top-left bbox to CGContext bottom-left
+        for (idx, face) in faces.enumerated() {
             let bb = face.boundingBox
             let cgRect = CGRect(x: bb.origin.x, y: hF - bb.origin.y - bb.height, width: bb.width, height: bb.height)
-            ctx.setStrokeColor(CGColor(red: 0.1, green: 0.95, blue: 0.45, alpha: 0.95))
-            ctx.setLineWidth(lineWidth)
-            ctx.stroke(cgRect)
 
-            // Draw 5 keypoints in bright cyan
-            ctx.setFillColor(CGColor(red: 0.0, green: 0.9, blue: 1.0, alpha: 1.0))
-            for pt in face.fivePoints {
-                let py = hF - pt.y
-                ctx.fillEllipse(in: CGRect(x: pt.x - dotR, y: py - dotR, width: dotR * 2, height: dotR * 2))
+            if items.contains(.faceMask) {
+                ctx.setFillColor(CGColor(red: 0.95, green: 0.2, blue: 0.75, alpha: 0.22))
+                ctx.setStrokeColor(CGColor(red: 0.95, green: 0.2, blue: 0.75, alpha: 0.85))
+                ctx.setLineWidth(lineWidth * 0.8)
+                if config.maskTypes.contains(.box) || config.hasCustomMaskPadding {
+                    let padT = cgRect.height * CGFloat(config.maskPaddingTop) / 100.0
+                    let padB = cgRect.height * CGFloat(config.maskPaddingBottom) / 100.0
+                    let padL = cgRect.width * CGFloat(config.maskPaddingLeft) / 100.0
+                    let padR = cgRect.width * CGFloat(config.maskPaddingRight) / 100.0
+                    let maskRect = CGRect(
+                        x: cgRect.minX + padL,
+                        y: cgRect.minY + padB,
+                        width: max(4, cgRect.width - padL - padR),
+                        height: max(4, cgRect.height - padT - padB)
+                    )
+                    ctx.fill(maskRect)
+                    ctx.stroke(maskRect)
+                } else {
+                    ctx.fillEllipse(in: cgRect)
+                    ctx.strokeEllipse(in: cgRect)
+                }
+            }
+
+            if items.contains(.boundingBox) {
+                ctx.setStrokeColor(CGColor(red: 0.1, green: 0.95, blue: 0.45, alpha: 0.95))
+                ctx.setLineWidth(lineWidth)
+                ctx.stroke(cgRect)
+            }
+
+            if items.contains(.contour), face.contour.count >= 2 {
+                ctx.setStrokeColor(CGColor(red: 1.0, green: 0.65, blue: 0.1, alpha: 0.95))
+                ctx.setLineWidth(lineWidth * 0.9)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: face.contour[0].x, y: hF - face.contour[0].y))
+                for pt in face.contour.dropFirst() {
+                    ctx.addLine(to: CGPoint(x: pt.x, y: hF - pt.y))
+                }
+                ctx.strokePath()
+            }
+
+            if items.contains(.landmarks5) {
+                ctx.setFillColor(CGColor(red: 0.0, green: 0.9, blue: 1.0, alpha: 1.0))
+                for pt in face.fivePoints {
+                    let py = hF - pt.y
+                    ctx.fillEllipse(in: CGRect(x: pt.x - dotR, y: py - dotR, width: dotR * 2, height: dotR * 2))
+                }
+            }
+
+            if items.contains(.faceScore) {
+                let label = String(format: "#%d %.0f%%", idx + 1, face.confidence * 100)
+                let fontSize = max(12.0, CGFloat(w) / 70.0)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .bold),
+                    .foregroundColor: NSColor(calibratedRed: 0.1, green: 0.98, blue: 0.5, alpha: 1.0),
+                    .backgroundColor: NSColor.black.withAlphaComponent(0.65)
+                ]
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+                let textY = min(hF - fontSize - 4, cgRect.maxY + 4)
+                (label as NSString).draw(at: CGPoint(x: cgRect.minX, y: textY), withAttributes: attrs)
+                NSGraphicsContext.restoreGraphicsState()
             }
         }
         return ctx.makeImage()
@@ -2393,7 +2916,7 @@ final class CoreMLSwapEngine {
 
     // MARK: - Reinhard Skin-Tone Color Transfer
 
-    private func matchColorStatistics(source: CGImage, target: CGImage, size: Int) -> CGImage? {
+    private func matchColorStatistics(source: CGImage, target: CGImage, size: Int, strength: Float = 0.65) -> CGImage? {
         let plane = size * size
         var srcRGBA = [UInt8](repeating: 0, count: plane * 4)
         var tgtRGBA = [UInt8](repeating: 0, count: plane * 4)
@@ -2450,7 +2973,6 @@ final class CoreMLSwapEngine {
         }
 
         // Gentle 65% color transfer to preserve identity while matching lighting
-        let strength: Float = 0.65
         let scaleR = 1.0 + strength * (min(max(sqrt(tVar.0 / max(sVar.0, 1.0)), 0.7), 1.35) - 1.0)
         let scaleG = 1.0 + strength * (min(max(sqrt(tVar.1 / max(sVar.1, 1.0)), 0.7), 1.35) - 1.0)
         let scaleB = 1.0 + strength * (min(max(sqrt(tVar.2 / max(sVar.2, 1.0)), 0.7), 1.35) - 1.0)

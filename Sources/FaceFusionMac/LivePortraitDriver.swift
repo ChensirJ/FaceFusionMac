@@ -10,7 +10,9 @@ final class LivePortraitDriverSession {
     private let workDir: URL
     private let sourceFile: URL
     private let drivingCropFile: URL
+    private let drivingRawFile: URL
     private let outputFile: URL
+    private let outputRawFile: URL
     private let process: Process
     private let stdinPipe: Pipe
     private let stdoutPipe: Pipe
@@ -59,14 +61,16 @@ final class LivePortraitDriverSession {
         self.workDir = work
         self.sourceFile = work.appendingPathComponent("anchor_source.png")
         self.drivingCropFile = work.appendingPathComponent("driving_256.png")
+        self.drivingRawFile = work.appendingPathComponent("driving_256.rgba")
         self.outputFile = work.appendingPathComponent("driven_out.png")
+        self.outputRawFile = work.appendingPathComponent("driven_256.rgba")
 
         let scriptURL = work.appendingPathComponent("lp_worker.py")
         try Self.pythonWorkerSource.write(to: scriptURL, atomically: true, encoding: .utf8)
 
         let proc = Process()
         proc.executableURL = python
-        proc.qualityOfService = .utility
+        proc.qualityOfService = .userInitiated
         proc.arguments = ["-u", scriptURL.path, "--models", modelDir.path]
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
@@ -99,7 +103,17 @@ final class LivePortraitDriverSession {
         close()
     }
 
-    /// Initializes the LivePortrait source appearance volume and reference driving pose once.
+    static func headCropRect(for faceBox: CGRect, imageWidth imgW: CGFloat, imageHeight imgH: CGFloat) -> CGRect {
+        // Wide square crop covering the whole head, jaw, and hairline (~2.25x face width).
+        let side = min(min(imgW, imgH), max(faceBox.width, faceBox.height) * 2.25)
+        let cx = faceBox.midX
+        let cy = faceBox.midY - faceBox.height * 0.08
+        let x0 = min(max(0, cx - side * 0.5), max(0, imgW - side))
+        let y0 = min(max(0, cy - side * 0.5), max(0, imgH - side))
+        return CGRect(x: floor(x0), y: floor(y0), width: max(16, floor(side)), height: max(16, floor(side)))
+    }
+
+    /// Initializes (or re-initializes on scene cut) the LivePortrait source appearance volume and reference driving pose.
     func setAnchor(sourceHead: CGImage, drivingAnchor: CGImage, faceBox: CGRect) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -107,15 +121,11 @@ final class LivePortraitDriverSession {
             throw Self.failure("LivePortrait driver session is closed.", "LivePortrait 驱动会话已关闭。", language: language)
         }
 
-        let imgW = CGFloat(sourceHead.width)
-        let imgH = CGFloat(sourceHead.height)
-        // Wide square crop covering the whole head, jaw, and hairline (~2.2x face width).
-        let side = min(min(imgW, imgH), max(faceBox.width, faceBox.height) * 2.25)
-        let cx = faceBox.midX
-        let cy = faceBox.midY - faceBox.height * 0.08
-        let x0 = min(max(0, cx - side * 0.5), max(0, imgW - side))
-        let y0 = min(max(0, cy - side * 0.5), max(0, imgH - side))
-        let rect = CGRect(x: floor(x0), y: floor(y0), width: floor(side), height: floor(side))
+        let rect = Self.headCropRect(
+            for: faceBox,
+            imageWidth: CGFloat(sourceHead.width),
+            imageHeight: CGFloat(sourceHead.height)
+        )
         self.cropRect = rect
 
         try MediaProcessor.saveImage(sourceHead, to: sourceFile)
@@ -135,6 +145,54 @@ final class LivePortraitDriverSession {
             let msg = (readResponseLine()?["error"] as? String) ?? "anchor init failed"
             throw Self.failure("LivePortrait anchor init failed: \(msg)", "LivePortrait 首帧初始化失败：\(msg)", language: language)
         }
+    }
+
+    /// Drives the anchor head using the current frame's dynamic face crop and returns ONLY the 256×256 driven head patch
+    /// via zero-compression raw RGBA8 bytes (eliminates 2× PNG zlib encode/decode per frame).
+    func driveFramePatch(_ drivingFrame: CGImage, faceBox: CGRect?) throws -> (patch: CGImage, cropRect: CGRect)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed, process.isRunning else {
+            throw Self.failure("LivePortrait driver cancelled.", "LivePortrait 驱动已取消。", language: language)
+        }
+        let rect: CGRect
+        if let faceBox {
+            rect = Self.headCropRect(
+                for: faceBox,
+                imageWidth: CGFloat(drivingFrame.width),
+                imageHeight: CGFloat(drivingFrame.height)
+            )
+        } else {
+            rect = self.cropRect
+        }
+        guard let rawRGBA = Self.cropAndResize256RawRGBA(drivingFrame, rect: rect) else {
+            return nil
+        }
+        try rawRGBA.write(to: drivingRawFile, options: .atomic)
+
+        let req: [String: Any] = [
+            "op": "drive_patch_raw",
+            "driving_raw_path": drivingRawFile.path,
+            "output_raw_path": outputRawFile.path
+        ]
+        try sendRequest(req)
+        guard let resp = readResponseLine(), (resp["ok"] as? Bool) == true else {
+            throw Self.failure("LivePortrait frame driving failed.", "LivePortrait 帧驱动失败。", language: language)
+        }
+        guard let outData = try? Data(contentsOf: outputRawFile),
+              outData.count == 256 * 256 * 4,
+              let provider = CGDataProvider(data: outData as CFData),
+              let img = CGImage(
+                width: 256, height: 256,
+                bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: 256 * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              ) else {
+            throw Self.failure("Could not decode LivePortrait frame.", "无法读取 LivePortrait 渲染帧。", language: language)
+        }
+        return (img, rect)
     }
 
     func driveFrame(_ drivingFrame: CGImage) throws -> CGImage {
@@ -228,6 +286,22 @@ final class LivePortraitDriverSession {
         return HeadGeneration.resized(cropped, width: 256, height: 256)
     }
 
+    private static func cropAndResize256RawRGBA(_ image: CGImage, rect: CGRect) -> Data? {
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let clamped = rect.intersection(bounds)
+        guard !clamped.isEmpty, let cropped = image.cropping(to: clamped) else { return nil }
+        var bytes = [UInt8](repeating: 255, count: 256 * 256 * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &bytes, width: 256, height: 256,
+            bitsPerComponent: 8, bytesPerRow: 256 * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 256, height: 256))
+        return Data(bytes)
+    }
+
     private static func failure(_ en: String, _ zh: String, language: AppLanguage) -> NSError {
         NSError(domain: "FaceFusionMac.LivePortraitDriver", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: language.t(en, zh)])
@@ -241,11 +315,6 @@ final class LivePortraitDriverSession {
     import cv2
     import numpy as np
     import onnxruntime as ort
-
-    try:
-        os.nice(10)
-    except Exception:
-        pass
 
 
     def emit(obj):
@@ -272,11 +341,25 @@ final class LivePortraitDriverSession {
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.intra_op_num_threads = max(2, min(6, (os.cpu_count() or 4) - 2))
-        providers = ["CPUExecutionProvider"]
+        opts.intra_op_num_threads = max(2, min(8, (os.cpu_count() or 4)))
+        avail = set(ort.get_available_providers())
+        use_coreml = "CoreMLExecutionProvider" in avail
 
         def load(name):
-            return ort.InferenceSession(os.path.join(args.models, name), sess_options=opts, providers=providers)
+            path = os.path.join(args.models, name)
+            if use_coreml:
+                try:
+                    return ort.InferenceSession(
+                        path,
+                        sess_options=opts,
+                        providers=[
+                            ("CoreMLExecutionProvider", {"MLComputeUnits": "ALL"}),
+                            "CPUExecutionProvider",
+                        ],
+                    )
+                except Exception:
+                    pass
+            return ort.InferenceSession(path, sess_options=opts, providers=["CPUExecutionProvider"])
 
         feat_sess = load("live_portrait_feature_extractor.onnx")
         mot_sess = load("live_portrait_motion_extractor.onnx")
@@ -323,9 +406,13 @@ final class LivePortraitDriverSession {
                         "prev_kp": None,
                     })
                     emit({"ok": True})
-                elif op == "drive":
-                    d = cv2.imread(req["driving_crop_path"], cv2.IMREAD_COLOR)
-                    di_in = to_tensor(d)
+                elif op == "drive" or op == "drive_patch" or op == "drive_patch_raw":
+                    if op == "drive_patch_raw":
+                        raw = np.fromfile(req["driving_raw_path"], dtype=np.uint8).reshape(256, 256, 4)
+                        di_in = (raw[:, :, :3].astype(np.float32) * (1.0 / 255.0)).transpose(2, 0, 1)[None]
+                    else:
+                        d = cv2.imread(req["driving_crop_path"], cv2.IMREAD_COLOR)
+                        di_in = to_tensor(d)
                     pi, yi, ri, si, ti, expi, _ = mot_sess.run(None, {"input": di_in})
                     R_di = create_rotation(float(np.squeeze(pi)), float(np.squeeze(yi)), float(np.squeeze(ri)))
 
@@ -348,17 +435,29 @@ final class LivePortraitDriverSession {
                         "source": kp_stitched,
                         "target": state["kp_s"],
                     })[0][0]
-                    gen_bgr = np.clip(gen.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)[:, :, ::-1]
 
-                    side = state["side"]
-                    x0, y0 = state["x0"], state["y0"]
-                    mask = state["mask"]
-                    out = state["src"].copy()
-                    gen_resized = cv2.resize(gen_bgr, (side, side), interpolation=cv2.INTER_CUBIC)
-                    patch = out[y0:y0+side, x0:x0+side].astype(np.float32)
-                    out[y0:y0+side, x0:x0+side] = np.clip(gen_resized.astype(np.float32) * mask + patch * (1.0 - mask), 0, 255).astype(np.uint8)
-                    cv2.imwrite(req["output_path"], out)
-                    emit({"ok": True})
+                    if op == "drive_patch_raw":
+                        gen_rgb = np.clip(gen.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
+                        out_rgba = np.empty((256, 256, 4), dtype=np.uint8)
+                        out_rgba[:, :, :3] = gen_rgb
+                        out_rgba[:, :, 3] = 255
+                        out_rgba.tofile(req["output_raw_path"])
+                        emit({"ok": True})
+                    elif op == "drive_patch":
+                        gen_bgr = np.clip(gen.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)[:, :, ::-1]
+                        cv2.imwrite(req["output_path"], gen_bgr)
+                        emit({"ok": True})
+                    else:
+                        gen_bgr = np.clip(gen.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)[:, :, ::-1]
+                        side = state["side"]
+                        x0, y0 = state["x0"], state["y0"]
+                        mask = state["mask"]
+                        out = state["src"].copy()
+                        gen_resized = cv2.resize(gen_bgr, (side, side), interpolation=cv2.INTER_CUBIC)
+                        patch = out[y0:y0+side, x0:x0+side].astype(np.float32)
+                        out[y0:y0+side, x0:x0+side] = np.clip(gen_resized.astype(np.float32) * mask + patch * (1.0 - mask), 0, 255).astype(np.uint8)
+                        cv2.imwrite(req["output_path"], out)
+                        emit({"ok": True})
                 else:
                     emit({"ok": False, "error": f"Unknown op: {op}"})
             except Exception as exc:
