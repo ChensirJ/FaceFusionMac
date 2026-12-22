@@ -111,7 +111,7 @@ Simply double-click `FaceFusionMac.app` — it automatically detects `~/FaceFusi
 **Troubleshooting:**
 - **"HeadRuntime not configured"**: Place the folder at `~/FaceFusionHeadRuntime` or select it via **Select HeadRuntime…** inside the app.
 - **"LivePortrait ONNX models not found"**: Run the `curl` command in Step 3 to place all 4 ONNX models in `live_portrait/`.
-- **Choosing a Video Head Swap mode**: Use **LivePortrait Driven (1st Frame)** (default) for talking-head or longer videos — FLUX.2 runs once on the first frame, and LivePortrait drives natural 512px expressions, blinking, lip motion, and 3D head pose with zero diffusion flicker. Use **Per-Frame FLUX.2** for short 3–10 s clips with large head turns.
+- **Choosing a Video Head Swap mode**: Use **LivePortrait Driven (Auto Scene Cut)** (default) for vlogs, multi-cut, talking-head, or longer videos — automatically detects scene cuts and scale jumps to re-anchor FLUX.2 per shot while driving expressions/pose on Apple Silicon CoreML and preserving 100% of the live background. Use **Per-Frame FLUX.2** for short 3–10 s clips with large head turns.
 
 ---
 
@@ -123,21 +123,27 @@ Simply double-click `FaceFusionMac.app` — it automatically detects `~/FaceFusi
 
 ---
 
-## ✨ Features (v1.0.10)
+## ✨ Features (v1.0.11)
+
+- **🎛️ Full FaceFusion Controls & Scenario Presets (New in v1.0.11)**
+  - **Scenario Presets**: 8 built-in presets (Standard, Natural Portrait, Glasses & Bangs Safe, Multi-Person, Low-Light, Cinema HD 2× Boost, Fast 720p Batch, Multi-Cut Vlog Head Swap) plus **Save New, Overwrite, Delete, Reset, and JSON Import/Export**
+  - **Face Swapper & Face Masker**: **Pixel Boost (`256×256` / `512×512`)**, adjustable Reinhard color-transfer strength, temporal landmark smoothing, combinable `Oval` / `Box` / `Region` masks, 4-side box padding, and **12 BiSeNet semantic region toggles**
+  - **Face Detector & Selector**: `One (Ordered + Index)` / `Many` / `Reference Match` (target reference face + ArcFace distance), 8 face ordering rules, detector score threshold, and min face size filter
+  - **Output & Video Trim**: Time-range trimming (`Trim Start/End`), output quality/bitrate, resolution cap, audio toggle, PNG/JPEG photo export quality, and 5 Face Debugger overlay toggles
 
 - **🖼️ Photo Studio**
   - Multi-source reference face blending (averaged 512-dim ArcFace embeddings)
   - 512px `FaceParser` semantic masking + adaptive facial contour transfer (`PhotoFaceContour`)
   - Local **FLUX.2 Klein 4B Head Swap**:
-    - Shared persistent worker (skips ~11 s cold-start reload across runs) + cached Qwen3 prompt embeddings + utility-QoS scheduling and capped MLX cache to keep macOS responsive
+    - Shared persistent worker (skips ~11 s cold-start reload across runs) + cached Qwen3 prompt embeddings + `.userInitiated` QoS and 2 GB MLX Metal cache
     - 3 speed/quality presets: **Fast (448px · 4s)** / **Balanced (512px · 4s)** / **HD (608px · 6s)**
-    - Automatic eyewear/frame/reflection erasure when the reference portrait has no glasses + dual-scale head mask that preserves long hair draping over shoulders
-  - Automatic EXIF orientation handling; composable **GFPGAN 1.4**, **MODNet / RMBG 1.4**, and **RealESRGAN 2×**
+    - Smart eyewear detection (only bumps to 6-step HD erasure when the target frame actually wears glasses) + dual-scale head mask preserving long hair
+  - Automatic EXIF orientation handling; composable **GFPGAN 1.4**, **MODNet / RMBG 1.4**, and **RealESRGAN 2×** (with blend control)
 
 - **🎬 Video Studio**
-  - **High-Quality Video Face Swap**: Upgraded to match Photo Studio fidelity with 512px `FaceParser` semantic masking, adaptive face contour blending, and smoothed landmarks
-  - **Video Head Swap (New in v1.0.10)**:
-    - **LivePortrait 3D Neural Driver**: Single-frame FLUX.2 eyeglass-free head swap + 512px LivePortrait neural animation for natural speech, blinking, and 3D head pose
+  - **High-Quality Video Face Swap**: 512px `FaceParser` semantic masking, adaptive face contour blending, and configurable landmark smoothing
+  - **Video Head Swap (Upgraded in v1.0.11)**:
+    - **LivePortrait 3D Neural Driver (Auto Scene Cut)**: Automatic scene-cut, zoom-jump, and head-turn re-anchoring; dynamic face-box tracking + live background preservation; accelerated with **`CoreMLExecutionProvider`** and raw RGBA zero-PNG-overhead I/O
     - **Per-Frame FLUX.2 Diffusion**: Persistent worker + cached prompt embeddings + motion-gated temporal smoothing
   - Bounded 3-frame async Producer–Consumer pipeline overlapping CoreML ANE inference with VideoToolbox H.264/HEVC encoding, hardened with per-frame `autoreleasepool` and periodic texture cache cleanup for stable 10,000+ frame exports
   - Proper handling of rotated vertical mobile videos & native CoreML **Wav2Lip 96** lip-sync with external audio muxing + AAC fallback
