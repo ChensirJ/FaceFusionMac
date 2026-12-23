@@ -173,9 +173,13 @@ struct ContentView: View {
 
     private var scenarioPresetsCard: some View {
         let isCustomSelected = (studio.selectedPreset?.isBuiltIn == false)
+        let scopeTitle = studio.activePresetScope.title(lang)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label(lang.t("Scenario Presets", "场景预设 (Presets)"), systemImage: "slider.horizontal.below.square.filled.and.square")
+                Label(
+                    lang.t("\(scopeTitle) Presets", "\(scopeTitle)场景预设"),
+                    systemImage: "slider.horizontal.below.square.filled.and.square"
+                )
                     .font(.subheadline.bold())
                 Spacer()
                 Menu {
@@ -216,19 +220,19 @@ struct ContentView: View {
                 Picker("", selection: Binding(
                     get: { studio.selectedPresetId },
                     set: { id in
-                        if let preset = studio.presets.first(where: { $0.id == id }) {
+                        if let preset = studio.activePresets.first(where: { $0.id == id }) {
                             studio.applyPreset(preset)
                         }
                     }
                 )) {
-                    Section(lang.t("Built-in Scenarios", "内置场景预设")) {
-                        ForEach(studio.presets.filter(\.isBuiltIn)) { p in
+                    Section(lang.t("Built-in \(scopeTitle) Scenarios", "内置\(scopeTitle)预设")) {
+                        ForEach(studio.activePresets.filter(\.isBuiltIn)) { p in
                             Text(p.displayName(lang)).tag(p.id)
                         }
                     }
-                    let userPresets = studio.presets.filter { !$0.isBuiltIn }
+                    let userPresets = studio.activePresets.filter { !$0.isBuiltIn }
                     if !userPresets.isEmpty {
-                        Section(lang.t("My Saved Presets", "我的自定义预设")) {
+                        Section(lang.t("My Saved \(scopeTitle) Presets", "我的\(scopeTitle)预设")) {
                             ForEach(userPresets) { p in
                                 Text("★ " + p.displayName(lang)).tag(p.id)
                             }
@@ -485,7 +489,9 @@ struct ContentView: View {
                     sliderRow(title: lang.t("Color Transfer Strength", "肤色迁移强度"), valueText: "\(Int(studio.config.colorTransferStrength * 100))%", value: Binding(get: { studio.config.colorTransferStrength }, set: { v in studio.updateConfig { $0.colorTransferStrength = v } }), range: 0.1...1.0)
                 }
 
-                sliderRow(title: lang.t("Temporal Smoothing (Anti-Jitter)", "视频关键点防抖平滑"), valueText: "\(Int(studio.config.temporalSmoothing * 100))%", value: Binding(get: { studio.config.temporalSmoothing }, set: { v in studio.updateConfig { $0.temporalSmoothing = v } }), range: 0.0...0.85)
+                if studio.workspaceMode == .video {
+                    sliderRow(title: lang.t("Temporal Smoothing (Anti-Jitter)", "视频关键点防抖平滑"), valueText: "\(Int(studio.config.temporalSmoothing * 100))%", value: Binding(get: { studio.config.temporalSmoothing }, set: { v in studio.updateConfig { $0.temporalSmoothing = v } }), range: 0.0...0.85)
+                }
             }
         }
         .padding(12)
@@ -828,7 +834,7 @@ struct ContentView: View {
     private var colorizerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(lang.t("Frame Colorizer (DDColor)", "老照片智能上色 (DDColor)"), systemImage: "paintpalette")
+                Label(lang.t("Frame Colorizer (DeOldify CoreML)", "老照片智能上色 (DeOldify CoreML)"), systemImage: "paintpalette")
                     .font(.subheadline.bold())
                 Spacer()
                 Toggle("", isOn: Binding(get: { studio.config.colorizerEnabled }, set: { v in studio.updateConfig { $0.colorizerEnabled = v } }))
@@ -958,83 +964,83 @@ struct ContentView: View {
             .buttonStyle(.plain)
 
             if studio.expandOutput {
-                sliderRow(title: lang.t("Output Video Quality", "视频导出画质 (码率)"), valueText: "\(studio.config.videoQuality)%", value: Binding(get: { Double(studio.config.videoQuality) }, set: { v in studio.updateConfig { $0.videoQuality = Int(v.rounded()) } }), range: 10...100)
+                if studio.workspaceMode == .video {
+                    sliderRow(title: lang.t("Output Video Quality", "视频导出画质 (码率)"), valueText: "\(studio.config.videoQuality)%", value: Binding(get: { Double(studio.config.videoQuality) }, set: { v in studio.updateConfig { $0.videoQuality = Int(v.rounded()) } }), range: 10...100)
 
-                HStack {
-                    Text(lang.t("Resolution Limit", "导出分辨率上限"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("", selection: Binding(
-                        get: { studio.config.outputResolutionLimit },
-                        set: { r in studio.updateConfig { $0.outputResolutionLimit = r } }
-                    )) {
-                        ForEach(OutputResolutionLimit.allCases) { r in
-                            Text(r.title(lang)).tag(r)
+                    HStack {
+                        Text(lang.t("Resolution Limit", "导出分辨率上限"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { studio.config.outputResolutionLimit },
+                            set: { r in studio.updateConfig { $0.outputResolutionLimit = r } }
+                        )) {
+                            ForEach(OutputResolutionLimit.allCases) { r in
+                                Text(r.title(lang)).tag(r)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(width: 145)
                     }
-                    .labelsHidden()
-                    .frame(width: 145)
-                }
 
-                toggleRow(lang.t("Keep Original Audio", "保留视频原音轨"), isOn: Binding(get: { studio.config.keepAudio }, set: { v in studio.updateConfig { $0.keepAudio = v } }))
+                    toggleRow(lang.t("Keep Original Audio", "保留视频原音轨"), isOn: Binding(get: { studio.config.keepAudio }, set: { v in studio.updateConfig { $0.keepAudio = v } }))
 
-                Divider()
+                    Divider()
 
-                toggleRow(lang.t("Trim Video Time Range", "仅处理指定时间段 (Trim)"), isOn: Binding(get: { studio.config.trimEnabled }, set: { v in studio.updateConfig { $0.trimEnabled = v } }))
+                    toggleRow(lang.t("Trim Video Time Range", "仅处理指定时间段 (Trim)"), isOn: Binding(get: { studio.config.trimEnabled }, set: { v in studio.updateConfig { $0.trimEnabled = v } }))
 
-                if studio.config.trimEnabled {
-                    let maxDur = max(studio.videoDurationSec, 10.0)
-                    sliderRow(
-                        title: lang.t("Trim Start (sec)", "开始时间（秒）"),
-                        valueText: String(format: "%.1fs", studio.config.trimStartSec),
-                        value: Binding(
-                            get: { min(studio.config.trimStartSec, maxDur) },
-                            set: { v in
-                                studio.updateConfig { cfg in
-                                    cfg.trimStartSec = v
-                                    if cfg.trimEndSec > 0 && cfg.trimEndSec <= v + 0.1 {
-                                        cfg.trimEndSec = min(maxDur, v + 1.0)
+                    if studio.config.trimEnabled {
+                        let maxDur = max(studio.videoDurationSec, 10.0)
+                        sliderRow(
+                            title: lang.t("Trim Start (sec)", "开始时间（秒）"),
+                            valueText: String(format: "%.1fs", studio.config.trimStartSec),
+                            value: Binding(
+                                get: { min(studio.config.trimStartSec, maxDur) },
+                                set: { v in
+                                    studio.updateConfig { cfg in
+                                        cfg.trimStartSec = v
+                                        if cfg.trimEndSec > 0 && cfg.trimEndSec <= v + 0.1 {
+                                            cfg.trimEndSec = min(maxDur, v + 1.0)
+                                        }
                                     }
                                 }
-                            }
-                        ),
-                        range: 0.0...max(0.5, maxDur - 0.5)
-                    )
-                    sliderRow(
-                        title: lang.t("Trim End (sec, 0=Full)", "结束时间（秒，0=到结尾）"),
-                        valueText: studio.config.trimEndSec <= 0.05
-                            ? lang.t("End", "结尾")
-                            : String(format: "%.1fs", studio.config.trimEndSec),
-                        value: Binding(
-                            get: { min(studio.config.trimEndSec, maxDur) },
-                            set: { v in studio.updateConfig { $0.trimEndSec = v } }
-                        ),
-                        range: 0.0...maxDur
-                    )
-                }
-
-                Divider()
-
-                HStack {
-                    Text(lang.t("Photo Format", "图片导出格式"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("", selection: Binding(
-                        get: { studio.config.photoExportFormat },
-                        set: { f in studio.updateConfig { $0.photoExportFormat = f } }
-                    )) {
-                        ForEach(PhotoExportFormat.allCases) { f in
-                            Text(f.title(lang)).tag(f)
-                        }
+                            ),
+                            range: 0.0...max(0.5, maxDur - 0.5)
+                        )
+                        sliderRow(
+                            title: lang.t("Trim End (sec, 0=Full)", "结束时间（秒，0=到结尾）"),
+                            valueText: studio.config.trimEndSec <= 0.05
+                                ? lang.t("End", "结尾")
+                                : String(format: "%.1fs", studio.config.trimEndSec),
+                            value: Binding(
+                                get: { min(studio.config.trimEndSec, maxDur) },
+                                set: { v in studio.updateConfig { $0.trimEndSec = v } }
+                            ),
+                            range: 0.0...maxDur
+                        )
                     }
-                    .labelsHidden()
-                    .frame(width: 145)
-                }
+                } else {
+                    HStack {
+                        Text(lang.t("Photo Format", "图片导出格式"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { studio.config.photoExportFormat },
+                            set: { f in studio.updateConfig { $0.photoExportFormat = f } }
+                        )) {
+                            ForEach(PhotoExportFormat.allCases) { f in
+                                Text(f.title(lang)).tag(f)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 145)
+                    }
 
-                if studio.config.photoExportFormat == .jpeg {
-                    sliderRow(title: lang.t("JPEG Quality", "JPEG 压缩质量"), valueText: "\(studio.config.photoExportQuality)%", value: Binding(get: { Double(studio.config.photoExportQuality) }, set: { v in studio.updateConfig { $0.photoExportQuality = Int(v.rounded()) } }), range: 50...100)
+                    if studio.config.photoExportFormat == .jpeg {
+                        sliderRow(title: lang.t("JPEG Quality", "JPEG 压缩质量"), valueText: "\(studio.config.photoExportQuality)%", value: Binding(get: { Double(studio.config.photoExportQuality) }, set: { v in studio.updateConfig { $0.photoExportQuality = Int(v.rounded()) } }), range: 50...100)
+                    }
                 }
             }
         }
@@ -1143,13 +1149,25 @@ struct ContentView: View {
                           || studio.isProcessingPhoto || !studio.modelsReady)
 
                 Button(action: { studio.runPhotoProcessing() }) {
-                    Label(lang.t("Swap Face", "换脸"), systemImage: "person.crop.circle")
-                        .fontWeight(.semibold)
+                    Label(
+                        (!studio.config.swapEnabled && studio.config.colorizerEnabled)
+                            ? lang.t("Colorize", "开始上色")
+                            : (studio.config.swapEnabled && studio.config.colorizerEnabled
+                               ? lang.t("Swap & Colorize", "换脸 + 上色")
+                               : lang.t("Swap Face", "换脸")),
+                        systemImage: (!studio.config.swapEnabled && studio.config.colorizerEnabled) ? "paintpalette.fill" : "person.crop.circle"
+                    )
+                    .fontWeight(.semibold)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.indigo)
-                .disabled(studio.photoOriginal == nil || studio.sourceFaces.count != 1
-                          || studio.isProcessingPhoto || !studio.modelsReady)
+                .disabled(
+                    studio.photoOriginal == nil ||
+                    studio.isProcessingPhoto ||
+                    !studio.modelsReady ||
+                    (studio.config.swapEnabled && studio.sourceFaces.count != 1) ||
+                    (!studio.config.swapEnabled && !studio.config.colorizerEnabled && studio.config.enhancerModel == .none && studio.config.bgRemoverModel == .none && studio.config.frameEnhancerModel == .none)
+                )
 
                 Button(action: { studio.exportProcessedPhoto() }) {
                     Label(lang.t("Export", "导出图片"), systemImage: "square.and.arrow.down")

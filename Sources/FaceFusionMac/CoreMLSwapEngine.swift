@@ -126,6 +126,9 @@ final class CoreMLSwapEngine {
         if config.lipSyncEnabled {
             try ensureAuxModelLoaded("Wav2Lip96")
         }
+        if config.colorizerEnabled && hasModel(named: "DeOldify") {
+            try ensureAuxModelLoaded("DeOldify")
+        }
     }
 
     func ensureSwapModelLoaded(_ type: SwapModelType) throws {
@@ -886,9 +889,12 @@ final class CoreMLSwapEngine {
             }
         }
 
-        // Stage 6: Frame Colorizer (DDColor)
+        // Stage 6: Frame Colorizer (Native CoreML DeOldify FP16, fallback to DDColor ONNX bridge)
         if config.colorizerEnabled {
-            if let colored = ONNXBridgeClient.shared.run(op: "colorize", image: currentCG, extra: [
+            if let deoldifyModel = getAuxModel("DeOldify"),
+               let colored = applyDeOldifyColorizer(to: currentCG, model: deoldifyModel, blend: config.colorizerBlend) {
+                currentCG = colored
+            } else if let colored = ONNXBridgeClient.shared.run(op: "colorize", image: currentCG, extra: [
                 "blend": config.colorizerBlend
             ]) {
                 currentCG = colored
@@ -1179,7 +1185,7 @@ final class CoreMLSwapEngine {
             }
             // Snap immediately on scene cut or fast head turn to avoid lag
             let baseAlpha = CGFloat(max(0.10, 1.0 - s))
-            let alpha: CGFloat = (maxDelta > faceWidth * 0.14) ? 1.0 : ((maxDelta > faceWidth * 0.04) ? max(baseAlpha, 0.85) : baseAlpha)
+            let alpha: CGFloat = (maxDelta > faceWidth * 0.12) ? 1.0 : ((maxDelta > faceWidth * 0.04) ? max(baseAlpha, 0.88) : baseAlpha)
             return zip(prev, raw).map { p, r in
                 CGPoint(x: p.x * (1 - alpha) + r.x * alpha, y: p.y * (1 - alpha) + r.y * alpha)
             }
@@ -2660,6 +2666,101 @@ final class CoreMLSwapEngine {
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius])
             .cropped(to: CGRect(x: 0, y: 0, width: outputSize, height: outputSize))
         return ci
+    }
+
+    // MARK: - Stage 6: Native CoreML DeOldify Frame Colorizer (FP16 ANE)
+
+    private func applyDeOldifyColorizer(to baseCG: CGImage, model: MLModel, blend: Double) -> CGImage? {
+        let size = 256
+        let plane = size * size
+        guard let resized = resizeCGImage(baseCG, width: size, height: size) else { return nil }
+        drawCGImageToRGBA(resized, into: &scratchCropRGBA256, size: size)
+
+        // DeOldify Artistic takes RGB [0, 255] grayscale-replicated NCHW Float32
+        let dst = targetInput256.dataPointer.assumingMemoryBound(to: Float.self)
+        for i in 0..<plane {
+            let idx = i * 4
+            let gray = 0.299 * Float(scratchCropRGBA256[idx])
+                + 0.587 * Float(scratchCropRGBA256[idx + 1])
+                + 0.114 * Float(scratchCropRGBA256[idx + 2])
+            dst[i] = gray
+            dst[plane + i] = gray
+            dst[2 * plane + i] = gray
+        }
+
+        guard let outFeature = try? model.prediction(
+            from: MLDictionaryFeatureProvider(dictionary: ["input": targetInput256])
+        ), let outArr = outFeature.featureValue(for: "output")?.multiArrayValue else {
+            return nil
+        }
+
+        let ptr = outArr.dataPointer.assumingMemoryBound(to: Float.self)
+        for i in 0..<plane {
+            let idx = i * 4
+            scratchOutRGBA256[idx] = UInt8(min(max(ptr[i], 0), 255))
+            scratchOutRGBA256[idx + 1] = UInt8(min(max(ptr[plane + i], 0), 255))
+            scratchOutRGBA256[idx + 2] = UInt8(min(max(ptr[2 * plane + i], 0), 255))
+            scratchOutRGBA256[idx + 3] = 255
+        }
+        guard let provider = CGDataProvider(data: Data(scratchOutRGBA256) as CFData),
+              let color256 = CGImage(
+                width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: size * 4, space: srgbColorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              ) else { return nil }
+
+        // Upscale predicted color to full resolution and merge original sharp luminance (Y) with predicted Cb/Cr!
+        let origW = baseCG.width
+        let origH = baseCG.height
+        guard let scaledColor = resizeCGImage(color256, width: origW, height: origH) else { return nil }
+
+        let total = origW * origH
+        var origRGBA = [UInt8](repeating: 0, count: total * 4)
+        var colRGBA = [UInt8](repeating: 0, count: total * 4)
+        guard let oCtx = CGContext(
+            data: &origRGBA, width: origW, height: origH, bitsPerComponent: 8, bytesPerRow: origW * 4,
+            space: srgbColorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ), let cCtx = CGContext(
+            data: &colRGBA, width: origW, height: origH, bitsPerComponent: 8, bytesPerRow: origW * 4,
+            space: srgbColorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        let fullRect = CGRect(x: 0, y: 0, width: origW, height: origH)
+        oCtx.draw(baseCG, in: fullRect)
+        cCtx.draw(scaledColor, in: fullRect)
+
+        let alpha = Float(min(max(blend, 0.0), 1.0))
+        let invAlpha = 1.0 - alpha
+        for i in 0..<total {
+            let idx = i * 4
+            let r0 = Float(origRGBA[idx])
+            let g0 = Float(origRGBA[idx + 1])
+            let b0 = Float(origRGBA[idx + 2])
+
+            let rc = Float(colRGBA[idx])
+            let gc = Float(colRGBA[idx + 1])
+            let bc = Float(colRGBA[idx + 2])
+
+            let yOrig = 0.299 * r0 + 0.587 * g0 + 0.114 * b0
+            let cb = -0.168736 * rc - 0.331264 * gc + 0.5 * bc
+            let cr = 0.5 * rc - 0.418688 * gc - 0.081312 * bc
+
+            let rm = min(max(yOrig + 1.402 * cr, 0), 255)
+            let gm = min(max(yOrig - 0.344136 * cb - 0.714136 * cr, 0), 255)
+            let bm = min(max(yOrig + 1.772 * cb, 0), 255)
+
+            origRGBA[idx] = UInt8(min(max(rm * alpha + r0 * invAlpha, 0), 255))
+            origRGBA[idx + 1] = UInt8(min(max(gm * alpha + g0 * invAlpha, 0), 255))
+            origRGBA[idx + 2] = UInt8(min(max(bm * alpha + b0 * invAlpha, 0), 255))
+            origRGBA[idx + 3] = 255
+        }
+        guard let outProv = CGDataProvider(data: Data(origRGBA) as CFData) else { return nil }
+        return CGImage(
+            width: origW, height: origH, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: origW * 4, space: srgbColorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: outProv, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
     }
 
     // MARK: - Stage 3: Background Remover (MODNet / RMBG 1.4)

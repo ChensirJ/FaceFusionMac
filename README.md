@@ -6,7 +6,7 @@
 
 > **专为 Apple Silicon（M1–M5）打造的纯原生 macOS 换脸 / 换头与 AI 影像工作台**，基于 [FaceFusion](https://github.com/facefusion/facefusion) 使用 **SwiftUI + CoreML (ANE FP16) + Metal + Accelerate** 构建。100% 本地离线运行，内置 **NSFW 安全拦截**，支持一键切换 **中文 / English**。
 
-## 🖼️ 界面预览（v1.0.11）
+## 🖼️ 界面预览（v1.0.12）
 
 | 图片工坊（Photo Studio） | 视频工坊（Video Studio） |
 | :---: | :---: |
@@ -14,13 +14,13 @@
 
 ---
 
-## 📦 下载与安装（v1.0.11）
+## 📦 下载与安装（v1.0.12）
 
-[下载 v1.0.11 DMG](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.11) · [全部 Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
+[下载 v1.0.12 DMG](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.12) · [全部 Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
 
-> **系统要求**：macOS 14.0+ · Apple Silicon Mac。DMG 已内置 9 个原生 CoreML 模型，**图片/视频换脸开箱即用，无需配置 Python**。
+> **系统要求**：macOS 14.0+ · Apple Silicon Mac。DMG 已内置 10 个原生 CoreML 模型（含 **DeOldify 老照片上色**），**图片/视频换脸与老照片上色均开箱即用，无需配置 Python**。
 
-1. 下载 `FaceFusionMac-v1.0.11-macos-arm64.dmg`，双击将 **FaceFusionMac.app** 拖入「应用程序（Applications）」。
+1. 下载 `FaceFusionMac-v1.0.12-macos-arm64.dmg`，双击将 **FaceFusionMac.app** 拖入「应用程序（Applications）」。
 2. 首次打开若提示「无法验证开发者 / 已损坏」，在终端执行放行：
    ```bash
    xattr -cr "/Applications/FaceFusionMac.app"
@@ -32,7 +32,8 @@
 ## ✨ 核心特性
 
 - **🎛️ 完整 FaceFusion 参数与场景预设（Presets）**
-  - 内置 8 套高频场景预设（默认均衡、自然特写精修、眼镜/刘海防遮挡、多人同框、暗光/复杂光影、影视高清精修、长视频极速、多转场 Vlog 视频换头），支持自定义**另存、覆盖、删除、重置**及 **JSON 导入/导出**。
+  - **图片 / 视频独立场景预设**：按工作区自动切换专属预设（图片内置 8 套、视频内置 9 套，含「转场/频繁转头」「老照片/老视频上色」「多转场 Vlog 换头」等），支持自定义**另存、覆盖、删除、重置**及 **JSON 导入/导出**。
+  - **原生 CoreML 老照片/老视频上色（DeOldify FP16）**：零 Python 依赖开箱即用，保留原图 100% 高清亮度细节，支持**无需参考人脸单独一键上色**，也可与换脸串联。
   - **Face Swapper & Masker**：支持 **Pixel Boost（256 / 512 2× 像素增强）**、Reinhard 肤色迁移强度、视频防抖平滑、`Oval / Box / Region` 多选遮罩、四边裁剪边距与 BiSeNet 12 类语义区域开关。
   - **Face Detector & Selector**：支持 `One（按排序选第 N 张脸）`、`Many（全部人脸）`、`Reference Match（目标人物照 + ArcFace 距离匹配）`、8 种排序规则、置信度与最小人脸尺寸过滤。
   - **导出与裁剪**：支持视频时间段裁剪（Trim）、码率画质、分辨率上限、音轨开关、PNG/JPEG 质量与 Face Debugger 5 项调试叠加。

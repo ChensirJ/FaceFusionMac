@@ -6,7 +6,7 @@
 
 > **Native Apple Silicon (M1–M5) macOS Face Swap, Head Swap & AI Media Studio** built on [FaceFusion](https://github.com/facefusion/facefusion) with **SwiftUI + CoreML (ANE FP16) + Metal + Accelerate**. 100% offline on-device inference, built-in **NSFW Guard**, and one-click **English / 中文** UI switching.
 
-## 🖼️ Screenshots (v1.0.11)
+## 🖼️ Screenshots (v1.0.12)
 
 | Photo Studio | Video Studio |
 | :---: | :---: |
@@ -14,13 +14,13 @@
 
 ---
 
-## 📦 Download & Install (v1.0.11)
+## 📦 Download & Install (v1.0.12)
 
-[Download v1.0.11 DMG](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.11) · [All Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
+[Download v1.0.12 DMG](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.12) · [All Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
 
-> **Requirements**: macOS 14.0+ on Apple Silicon. Bundles 9 native CoreML models — **Photo & Video Face Swap work out of the box with no Python setup**.
+> **Requirements**: macOS 14.0+ on Apple Silicon. Bundles 10 native CoreML models (including **DeOldify Colorizer**) — **Photo/Video Face Swap and Old Photo Colorization work out of the box with no Python setup**.
 
-1. Download `FaceFusionMac-v1.0.11-macos-arm64.dmg` and drag **FaceFusionMac.app** into **Applications**.
+1. Download `FaceFusionMac-v1.0.12-macos-arm64.dmg` and drag **FaceFusionMac.app** into **Applications**.
 2. If macOS reports an unidentified developer / damaged app (ad-hoc signed open-source build), run:
    ```bash
    xattr -cr "/Applications/FaceFusionMac.app"
@@ -32,7 +32,8 @@
 ## ✨ Features
 
 - **🎛️ Full FaceFusion Controls & Scenario Presets**
-  - 8 built-in scenario presets (Standard, Natural Portrait, Glasses & Bangs Safe, Multi-Person, Low-Light, Cinema HD 2× Boost, Fast 720p Batch, Multi-Cut Vlog Head Swap) with **Save New, Overwrite, Delete, Reset, and JSON Import/Export**.
+  - **Separate Photo & Video Presets**: Context-aware built-in presets (8 Photo + 9 Video, including Fast Cuts & Head Turns, Old Photo/Video Colorizer, and Multi-Cut Vlog Head Swap) with **Save New, Overwrite, Delete, Reset, and JSON Import/Export**.
+  - **Native CoreML Old Photo/Video Colorizer (DeOldify FP16)**: Zero Python setup, preserves 100% original sharp luminance, works standalone without a reference face or chained with Face Swap.
   - **Face Swapper & Masker**: **Pixel Boost (`256×256` / `512×512`)**, Reinhard color-transfer strength, temporal landmark smoothing, combinable `Oval / Box / Region` masks, 4-side box padding, and 12 BiSeNet semantic region toggles.
   - **Face Detector & Selector**: `One (Ordered + Index)`, `Many`, and `Reference Match` (target reference face + ArcFace cosine distance), 8 face ordering rules, detector score threshold, and min face size filter.
   - **Output & Trim**: Video time-range trimming, bitrate quality, resolution cap, audio toggle, PNG/JPEG export quality, and 5 Face Debugger overlay toggles.

@@ -45,7 +45,8 @@ final class CameraController: NSObject, ObservableObject {
     // MARK: - Unified Pipeline Config & Scenario Presets
     @Published var config = PipelineConfig()
     @Published var presets: [ScenarioPreset] = []
-    @Published var selectedPresetId: String = "builtin.standard"
+    @Published var selectedPhotoPresetId: String = "builtin.photo.standard"
+    @Published var selectedVideoPresetId: String = "builtin.video.standard"
     @Published var showSavePresetSheet: Bool = false
     @Published var newPresetName: String = ""
     @Published var newPresetNote: String = ""
@@ -149,10 +150,29 @@ final class CameraController: NSObject, ObservableObject {
         loadInitialModelsAsync()
     }
 
-    // MARK: - Scenario Presets Management
+    // MARK: - Scenario Presets Management (Split by Photo / Video Workspace)
+
+    var activePresetScope: PresetScope {
+        workspaceMode == .photo ? .photo : .video
+    }
+
+    var activePresets: [ScenarioPreset] {
+        presets.filter { $0.scope == activePresetScope }
+    }
+
+    var selectedPresetId: String {
+        get { workspaceMode == .photo ? selectedPhotoPresetId : selectedVideoPresetId }
+        set {
+            if workspaceMode == .photo {
+                selectedPhotoPresetId = newValue
+            } else {
+                selectedVideoPresetId = newValue
+            }
+        }
+    }
 
     var selectedPreset: ScenarioPreset? {
-        presets.first { $0.id == selectedPresetId }
+        activePresets.first { $0.id == selectedPresetId } ?? activePresets.first
     }
 
     private func currentFullConfigSnapshot() -> PipelineConfig {
@@ -171,7 +191,11 @@ final class CameraController: NSObject, ObservableObject {
         if !availableSwapModels.isEmpty && !availableSwapModels.contains(next.swapModel) {
             next.swapModel = availableSwapModels[0]
         }
-        selectedPresetId = preset.id
+        if preset.scope == .photo {
+            selectedPhotoPresetId = preset.id
+        } else {
+            selectedVideoPresetId = preset.id
+        }
         videoCodec = next.videoCodec
         videoProcessingMode = next.videoProcessingMode
         videoHeadSwapEngineMode = next.videoHeadSwapEngineMode
@@ -179,27 +203,29 @@ final class CameraController: NSObject, ObservableObject {
         videoHeadTemporalSmoothingEnabled = next.videoHeadTemporalSmoothingEnabled
         videoHeadTemporalSmoothing = next.videoHeadTemporalSmoothing
         updateConfig { $0 = next }
-        statusText = language.t("Applied preset: \(preset.nameEn)", "已应用预设场景：\(preset.nameZh)")
+        statusText = language.t("Applied \(preset.scope.title(.en)) preset: \(preset.nameEn)", "已应用\(preset.scope.title(.zh))预设：\(preset.nameZh)")
     }
 
     func saveNewPreset(name: String, note: String = "") {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let scope = activePresetScope
         let snap = currentFullConfigSnapshot()
         let noteText = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let preset = ScenarioPreset(
             id: "user.\(UUID().uuidString)",
             nameEn: trimmed,
             nameZh: trimmed,
-            noteEn: noteText.isEmpty ? "Custom scenario preset" : noteText,
-            noteZh: noteText.isEmpty ? "自定义场景预设" : noteText,
+            noteEn: noteText.isEmpty ? "Custom \(scope.title(.en)) preset" : noteText,
+            noteZh: noteText.isEmpty ? "自定义\(scope.title(.zh))场景预设" : noteText,
+            scope: scope,
             isBuiltIn: false,
             config: snap
         )
         presets.append(preset)
         presetManager.saveUserPresets(presets)
         selectedPresetId = preset.id
-        statusText = language.t("Saved preset: \(trimmed)", "已保存预设场景：\(trimmed)")
+        statusText = language.t("Saved \(scope.title(.en)) preset: \(trimmed)", "已保存\(scope.title(.zh))预设：\(trimmed)")
     }
 
     func updateSelectedPreset() {
@@ -214,11 +240,16 @@ final class CameraController: NSObject, ObservableObject {
 
     func deletePreset(id: String) {
         guard let idx = presets.firstIndex(where: { $0.id == id }), !presets[idx].isBuiltIn else { return }
+        let scope = presets[idx].scope
         let name = presets[idx].displayName(language)
         presets.remove(at: idx)
         presetManager.saveUserPresets(presets)
-        if selectedPresetId == id {
-            selectedPresetId = presets.first?.id ?? "builtin.standard"
+        let fallback = presets.first(where: { $0.scope == scope })?.id
+            ?? (scope == .photo ? "builtin.photo.standard" : "builtin.video.standard")
+        if scope == .photo && selectedPhotoPresetId == id {
+            selectedPhotoPresetId = fallback
+        } else if scope == .video && selectedVideoPresetId == id {
+            selectedVideoPresetId = fallback
         }
         statusText = language.t("Deleted preset: \(name)", "已删除预设场景：\(name)")
     }
@@ -248,9 +279,10 @@ final class CameraController: NSObject, ObservableObject {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                let imported = try presetManager.importPreset(from: url)
+                let imported = try presetManager.importPreset(from: url, fallbackScope: activePresetScope)
                 presets.append(imported)
                 presetManager.saveUserPresets(presets)
+                workspaceMode = (imported.scope == .photo) ? .photo : .video
                 applyPreset(imported)
             } catch {
                 statusText = language.t("Import failed: \(error.localizedDescription)", "导入预设失败：\(error.localizedDescription)")
@@ -259,7 +291,8 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func resetAllSettings() {
-        if let standard = presets.first(where: { $0.id == "builtin.standard" }) {
+        let stdId = (activePresetScope == .photo) ? "builtin.photo.standard" : "builtin.video.standard"
+        if let standard = presets.first(where: { $0.id == stdId }) {
             applyPreset(standard)
         } else {
             var def = PipelineConfig()
@@ -268,7 +301,7 @@ final class CameraController: NSObject, ObservableObject {
             }
             updateConfig { $0 = def }
         }
-        statusText = language.t("Reset all settings to default", "已重置所有设置为默认值")
+        statusText = language.t("Reset settings to default", "已重置当前工作区设置为默认值")
     }
 
     // MARK: - Target Reference Face (for FaceFusion Reference Selector Mode)
@@ -428,7 +461,11 @@ final class CameraController: NSObject, ObservableObject {
     // MARK: - Webcam Mode
 
     func switchWorkspace(to mode: WorkspaceMode) {
+        guard workspaceMode != mode else { return }
         workspaceMode = mode
+        if let preset = selectedPreset {
+            applyPreset(preset)
+        }
     }
 
     func toggleCamera() {
@@ -619,54 +656,64 @@ final class CameraController: NSObject, ObservableObject {
 
     func runPhotoProcessing(replaceHead: Bool = false) {
         guard let orig = photoOriginal, !isProcessingPhoto else { return }
-        guard sourceFaces.count == 1, let item = sourceFaces.first,
-              let reference = item.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            statusText = language.t("Add one reference portrait.", "请选择一张参考肖像。")
-            return
-        }
         let snapLanguage = language
         let snapConfig = config
         let snapHeadPreset = headSwapQualityPreset
+        let needsReference = replaceHead || snapConfig.swapEnabled
+        let referenceItem = sourceFaces.first
+        let referenceCG = referenceItem?.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+
+        if needsReference && (sourceFaces.count != 1 || referenceCG == nil) {
+            statusText = language.t("Add one reference portrait.", "请选择一张参考肖像。")
+            return
+        }
         isProcessingPhoto = true
         statusText = replaceHead ? language.t("Replacing the head locally…", "正在本地换头（常驻加速）…")
-            : language.t("Swapping face…", "正在换脸…")
+            : (!snapConfig.swapEnabled && snapConfig.colorizerEnabled
+               ? language.t("Colorizing photo via CoreML DeOldify…", "正在使用原生 CoreML DeOldify 智能上色…")
+               : language.t("Swapping face…", "正在换脸…"))
 
         photoQueue.async { [weak self] in
             guard let self else { return }
             do {
                 let start = CFAbsoluteTimeGetCurrent()
-                let swapped: CGImage
-                if replaceHead {
-                    swapped = try self.engine.swapPhotoHead(in: orig, using: reference, language: snapLanguage,
-                                                           settings: snapConfig, preset: snapHeadPreset) { [weak self] phase in
+                let baseForPost: CGImage
+                if replaceHead, let ref = referenceCG {
+                    baseForPost = try self.engine.swapPhotoHead(in: orig, using: ref, language: snapLanguage,
+                                                                settings: snapConfig, preset: snapHeadPreset) { [weak self] phase in
                         DispatchQueue.main.async {
-                            guard let self, self.photoOriginal === orig, self.sourceFaces.first?.id == item.id
+                            guard let self, self.photoOriginal === orig, self.sourceFaces.first?.id == referenceItem?.id
                             else { return }
                             self.statusText = phase
                         }
                     }
+                } else if snapConfig.swapEnabled, let ref = referenceCG {
+                    baseForPost = try self.engine.swapPhotoFace(in: orig, using: ref, language: snapLanguage,
+                                                                settings: snapConfig)
                 } else {
-                    swapped = try self.engine.swapPhotoFace(in: orig, using: reference, language: snapLanguage,
-                                                           settings: snapConfig)
+                    baseForPost = orig
                 }
                 var additionalSettings = snapConfig
                 additionalSettings.swapEnabled = false
                 try self.engine.ensurePipelineModelsLoaded(for: additionalSettings)
-                let result = self.engine.processImage(swapped, config: additionalSettings).image
+                let result = self.engine.processImage(baseForPost, config: additionalSettings).image
                 let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
                 DispatchQueue.main.async {
                     self.isProcessingPhoto = false
-                    guard self.photoOriginal === orig, self.sourceFaces.first?.id == item.id else { return }
+                    guard self.photoOriginal === orig else { return }
                     self.photoProcessed = result
                     self.photoCompareOriginal = false
                     self.photoProcessMs = elapsed
-                    self.statusText = replaceHead ? self.language.t("Head swap ready.", "换头完成。")
-                        : self.language.t("Face swap ready.", "换脸完成。")
+                    self.statusText = replaceHead
+                        ? self.language.t("Head swap ready.", "换头完成。")
+                        : (!snapConfig.swapEnabled && snapConfig.colorizerEnabled
+                           ? self.language.t("Colorization ready.", "老照片上色完成。")
+                           : self.language.t("Face swap ready.", "换脸完成。"))
                 }
             } catch {
                 DispatchQueue.main.async {
                     self.isProcessingPhoto = false
-                    guard self.photoOriginal === orig, self.sourceFaces.first?.id == item.id else { return }
+                    guard self.photoOriginal === orig else { return }
                     self.statusText = snapLanguage.t("Photo processing failed", "图片处理失败")
                         + " · " + error.localizedDescription
                 }
