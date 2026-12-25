@@ -123,7 +123,7 @@ final class FaceDetector {
         missedFrames = 0
     }
 
-    /// Ultra-fast webcam/video face detection:
+    /// Ultra-fast video face detection:
     /// Runs Vision on a ~320px GPU-downscaled image (3-4x faster than 720p), maps normalized landmarks
     /// back to full-resolution top-left coordinates, and applies configurable EMA smoothing.
     func detectPrimaryFaceFast(

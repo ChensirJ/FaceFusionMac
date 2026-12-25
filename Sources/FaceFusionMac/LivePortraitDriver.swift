@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import ImageIO
 
 /// Long-lived local LivePortrait ONNX neural driving worker.
 /// Takes a single FLUX.2 head-swapped anchor image and animates its eyes, eyebrows,
@@ -11,7 +10,6 @@ final class LivePortraitDriverSession {
     private let sourceFile: URL
     private let drivingCropFile: URL
     private let drivingRawFile: URL
-    private let outputFile: URL
     private let outputRawFile: URL
     private let process: Process
     private let stdinPipe: Pipe
@@ -62,8 +60,7 @@ final class LivePortraitDriverSession {
         self.sourceFile = work.appendingPathComponent("anchor_source.png")
         self.drivingCropFile = work.appendingPathComponent("driving_256.png")
         self.drivingRawFile = work.appendingPathComponent("driving_256.rgba")
-        self.outputFile = work.appendingPathComponent("driven_out.png")
-        self.outputRawFile = work.appendingPathComponent("driven_256.rgba")
+        self.outputRawFile = work.appendingPathComponent("driven.rgba")
 
         let scriptURL = work.appendingPathComponent("lp_worker.py")
         try Self.pythonWorkerSource.write(to: scriptURL, atomically: true, encoding: .utf8)
@@ -140,15 +137,11 @@ final class LivePortraitDriverSession {
             "driving_crop_path": drivingCropFile.path,
             "crop": [Int(rect.minX), Int(rect.minY), Int(rect.width)]
         ]
-        try sendRequest(req)
-        guard let resp = readResponseLine(), (resp["ok"] as? Bool) == true else {
-            let msg = (readResponseLine()?["error"] as? String) ?? "anchor init failed"
-            throw Self.failure("LivePortrait anchor init failed: \(msg)", "LivePortrait 首帧初始化失败：\(msg)", language: language)
-        }
+        _ = try request(req, stage: language.t("anchor initialization", "首帧初始化"))
     }
 
-    /// Drives the anchor head using the current frame's dynamic face crop and returns ONLY the 256×256 driven head patch
-    /// via zero-compression raw RGBA8 bytes (eliminates 2× PNG zlib encode/decode per frame).
+    /// The motion extractor consumes 256x256. The generator returns its own native resolution.
+    /// Transport the patch as raw RGBA8, not PNG, and validate the dimensions before decoding.
     func driveFramePatch(_ drivingFrame: CGImage, faceBox: CGRect?) throws -> (patch: CGImage, cropRect: CGRect)? {
         lock.lock()
         defer { lock.unlock() }
@@ -175,17 +168,19 @@ final class LivePortraitDriverSession {
             "driving_raw_path": drivingRawFile.path,
             "output_raw_path": outputRawFile.path
         ]
-        try sendRequest(req)
-        guard let resp = readResponseLine(), (resp["ok"] as? Bool) == true else {
-            throw Self.failure("LivePortrait frame driving failed.", "LivePortrait 帧驱动失败。", language: language)
+        let response = try request(req, stage: language.t("frame driving", "帧驱动"))
+        guard let width = response["width"] as? Int, let height = response["height"] as? Int,
+              width == height, (1...2048).contains(width) else {
+            throw Self.failure("Invalid LivePortrait patch dimensions.", "LivePortrait 输出图块尺寸异常。", language: language)
         }
+        let rowBytes = width * 4
         guard let outData = try? Data(contentsOf: outputRawFile),
-              outData.count == 256 * 256 * 4,
+              outData.count == rowBytes * height,
               let provider = CGDataProvider(data: outData as CFData),
               let img = CGImage(
-                width: 256, height: 256,
+                width: width, height: height,
                 bitsPerComponent: 8, bitsPerPixel: 32,
-                bytesPerRow: 256 * 4,
+                bytesPerRow: rowBytes,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
@@ -193,34 +188,6 @@ final class LivePortraitDriverSession {
             throw Self.failure("Could not decode LivePortrait frame.", "无法读取 LivePortrait 渲染帧。", language: language)
         }
         return (img, rect)
-    }
-
-    func driveFrame(_ drivingFrame: CGImage) throws -> CGImage {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !isClosed, process.isRunning else {
-            throw Self.failure("LivePortrait driver cancelled.", "LivePortrait 驱动已取消。", language: language)
-        }
-        guard let driving256 = Self.cropAndResize256(drivingFrame, rect: cropRect) else {
-            return drivingFrame
-        }
-        try MediaProcessor.saveImage(driving256, to: drivingCropFile)
-
-        let req: [String: Any] = [
-            "op": "drive",
-            "driving_crop_path": drivingCropFile.path,
-            "output_path": outputFile.path
-        ]
-        try sendRequest(req)
-        guard let resp = readResponseLine(), (resp["ok"] as? Bool) == true else {
-            throw Self.failure("LivePortrait frame driving failed.", "LivePortrait 帧驱动失败。", language: language)
-        }
-        guard let bytes = try? Data(contentsOf: outputFile),
-              let src = CGImageSourceCreateWithData(bytes as CFData, nil),
-              let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
-            throw Self.failure("Could not decode LivePortrait frame.", "无法读取 LivePortrait 渲染帧。", language: language)
-        }
-        return img
     }
 
     func cancel() {
@@ -255,10 +222,19 @@ final class LivePortraitDriverSession {
         try? FileManager.default.removeItem(at: workDir)
     }
 
-    private func sendRequest(_ payload: [String: Any]) throws {
+    // One request has exactly one reply, including on failure. Never block waiting
+    // for a second line to obtain the error contained in the first one.
+    private func request(_ payload: [String: Any], stage: String) throws -> [String: Any] {
         var data = try JSONSerialization.data(withJSONObject: payload)
         data.append(0x0A)
-        stdinPipe.fileHandleForWriting.write(data)
+        try stdinPipe.fileHandleForWriting.write(contentsOf: data)
+        let reply = readResponseLine()
+        guard let reply, reply["ok"] as? Bool == true else {
+            let message = reply?["error"] as? String ?? language.t("worker disconnected", "驱动进程已断开")
+            let detail = String(message.prefix(400))
+            throw Self.failure("LivePortrait \(stage) failed: \(detail)", "LivePortrait \(stage)失败：\(detail)", language: language)
+        }
+        return reply
     }
 
     private func readResponseLine() -> [String: Any]? {
@@ -394,25 +370,15 @@ final class LivePortraitDriverSession {
                     p0, y0a, r0, s0, t0, exp0, _ = mot_sess.run(None, {"input": d0_in})
                     R_d0 = create_rotation(float(np.squeeze(p0)), float(np.squeeze(y0a)), float(np.squeeze(r0)))
 
-                    mask = np.zeros((side, side), dtype=np.float32)
-                    pad = max(8, side // 12)
-                    mask[pad:side-pad, pad:side-pad] = 1.0
-                    mask = cv2.GaussianBlur(mask, (0, 0), pad * 0.45)[..., None]
-
                     state.update({
-                        "src": src, "x0": x0, "y0": y0, "side": side, "mask": mask,
                         "fv_s": fv_s, "R_s": R_s, "ss": ss, "ts": ts, "exps": exps, "xcs": xcs, "kp_s": kp_s,
                         "R_d0": R_d0, "s0": s0, "t0": t0, "exp0": exp0,
                         "prev_kp": None,
                     })
                     emit({"ok": True})
-                elif op == "drive" or op == "drive_patch" or op == "drive_patch_raw":
-                    if op == "drive_patch_raw":
-                        raw = np.fromfile(req["driving_raw_path"], dtype=np.uint8).reshape(256, 256, 4)
-                        di_in = (raw[:, :, :3].astype(np.float32) * (1.0 / 255.0)).transpose(2, 0, 1)[None]
-                    else:
-                        d = cv2.imread(req["driving_crop_path"], cv2.IMREAD_COLOR)
-                        di_in = to_tensor(d)
+                elif op == "drive_patch_raw":
+                    raw = np.fromfile(req["driving_raw_path"], dtype=np.uint8).reshape(256, 256, 4)
+                    di_in = (raw[:, :, :3].astype(np.float32) * (1.0 / 255.0)).transpose(2, 0, 1)[None]
                     pi, yi, ri, si, ti, expi, _ = mot_sess.run(None, {"input": di_in})
                     R_di = create_rotation(float(np.squeeze(pi)), float(np.squeeze(yi)), float(np.squeeze(ri)))
 
@@ -436,28 +402,13 @@ final class LivePortraitDriverSession {
                         "target": state["kp_s"],
                     })[0][0]
 
-                    if op == "drive_patch_raw":
-                        gen_rgb = np.clip(gen.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
-                        out_rgba = np.empty((256, 256, 4), dtype=np.uint8)
-                        out_rgba[:, :, :3] = gen_rgb
-                        out_rgba[:, :, 3] = 255
-                        out_rgba.tofile(req["output_raw_path"])
-                        emit({"ok": True})
-                    elif op == "drive_patch":
-                        gen_bgr = np.clip(gen.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)[:, :, ::-1]
-                        cv2.imwrite(req["output_path"], gen_bgr)
-                        emit({"ok": True})
-                    else:
-                        gen_bgr = np.clip(gen.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)[:, :, ::-1]
-                        side = state["side"]
-                        x0, y0 = state["x0"], state["y0"]
-                        mask = state["mask"]
-                        out = state["src"].copy()
-                        gen_resized = cv2.resize(gen_bgr, (side, side), interpolation=cv2.INTER_CUBIC)
-                        patch = out[y0:y0+side, x0:x0+side].astype(np.float32)
-                        out[y0:y0+side, x0:x0+side] = np.clip(gen_resized.astype(np.float32) * mask + patch * (1.0 - mask), 0, 255).astype(np.uint8)
-                        cv2.imwrite(req["output_path"], out)
-                        emit({"ok": True})
+                    gen_rgb = np.clip(gen.transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
+                    h, w, channels = gen_rgb.shape
+                    if channels != 3 or h != w or not 1 <= w <= 2048:
+                        raise ValueError(f"Invalid LivePortrait output shape: {gen_rgb.shape}")
+                    out_rgba = cv2.cvtColor(gen_rgb, cv2.COLOR_RGB2RGBA)
+                    out_rgba.tofile(req["output_raw_path"])
+                    emit({"ok": True, "width": w, "height": h})
                 else:
                     emit({"ok": False, "error": f"Unknown op: {op}"})
             except Exception as exc:

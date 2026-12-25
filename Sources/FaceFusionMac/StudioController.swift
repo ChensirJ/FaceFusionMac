@@ -1,6 +1,6 @@
-import AVFoundation
 import AppKit
 import CoreGraphics
+import CoreImage
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -11,7 +11,7 @@ struct SourceFaceItem: Identifiable {
     let image: NSImage
 }
 
-final class CameraController: NSObject, ObservableObject {
+final class StudioController: ObservableObject {
     // MARK: - Workspace & Global State
     @Published var language: AppLanguage = {
         if let envLang = ProcessInfo.processInfo.environment["FACEFUSION_LANG"],
@@ -32,7 +32,7 @@ final class CameraController: NSObject, ObservableObject {
     func toggleLanguage() {
         language = (language == .en) ? .zh : .en
         UserDefaults.standard.set(language.rawValue, forKey: "app_language")
-        if modelsReady && !isRunning && !isProcessingPhoto && !isProcessingVideo {
+        if modelsReady && !isProcessingPhoto && !isProcessingVideo {
             statusText = modelReadyText
         }
     }
@@ -54,7 +54,6 @@ final class CameraController: NSObject, ObservableObject {
     @Published var expandSelector: Bool = false
     @Published var expandOutput: Bool = false
     @Published var targetReferenceImage: NSImage?
-    @Published var hasValidTargetReferenceFace: Bool = false
     private let presetManager = PresetManager()
     private(set) var availableSwapModels: [SwapModelType] = []
 
@@ -62,21 +61,12 @@ final class CameraController: NSObject, ObservableObject {
         language.t("Core ML engine ready", "Core ML 引擎就绪")
     }
 
-    // MARK: - Webcam State
-    let metalSink = MetalFrameSink()
-    @Published var isRunning: Bool = false
-    @Published var isMirrored: Bool = true
-    @Published var fps: Double = 0
-    @Published var inferenceMs: Double = 0
-    @Published var resolutionPreset: ResolutionPreset = .hd720p
-
     // MARK: - Photo Studio State
     @Published var photoURL: URL?
     @Published var photoOriginal: CGImage?
     @Published var photoProcessed: CGImage?
     @Published var photoCompareOriginal: Bool = false
     @Published var isProcessingPhoto: Bool = false
-    @Published var photoProcessMs: Double = 0
     @Published var isPhotoDropTargeted: Bool = false
 
     // MARK: - Video Studio & Lip Sync Audio State
@@ -98,59 +88,34 @@ final class CameraController: NSObject, ObservableObject {
     @Published var isProcessingVideo: Bool = false
     @Published var isVideoDropTargeted: Bool = false
 
-    enum ResolutionPreset: String, CaseIterable, Identifiable {
-        case sd480p = "640×480 (Fast)"
-        case hd720p = "1280×720 (HD)"
-        var id: String { rawValue }
-        func title(_ lang: AppLanguage) -> String {
-            switch self {
-            case .sd480p: return lang.t("640×480 (Fast)", "640×480 (极速)")
-            case .hd720p: return lang.t("1280×720 (HD)", "1280×720 (高清)")
-            }
-        }
-        var avPreset: AVCaptureSession.Preset {
-            switch self {
-            case .sd480p: return .vga640x480
-            case .hd720p: return .hd1280x720
-            }
-        }
-    }
-
     private let engine = CoreMLSwapEngine()
     private let mediaProcessor = MediaProcessor()
-    private var session: AVCaptureSession?
-    private let sessionQueue = DispatchQueue(label: "com.facefusionmac.session", qos: .userInitiated)
-    private let videoQueue = DispatchQueue(label: "com.facefusionmac.camera", qos: .userInteractive)
     private let modelLoadQueue = DispatchQueue(label: "com.facefusionmac.modelload", qos: .userInitiated)
     private let photoQueue = DispatchQueue(label: "com.facefusionmac.photo", qos: .userInitiated)
     private let videoStudioQueue = DispatchQueue(label: "com.facefusionmac.videostudio", qos: .userInitiated)
 
-    private var isProcessingFrame = false
-    private let processingLock = NSLock()
     private let stateLock = NSLock()
-
-    // Thread-safe mirrors for real-time camera thread
-    private var isCapturingFlag = false
-    private var mirrorFlag = true
-    private var configFlag = PipelineConfig()
     private var cancelVideoFlag = false
+    private let photoCIContext = CIContext(options: [.cacheIntermediates: false])
 
-    // FPS tracking
-    private var frameCount = 0
-    private var lastFpsTime = CFAbsoluteTimeGetCurrent()
-
-    override init() {
-        super.init()
+    init() {
         availableSwapModels = engine.availableSwapModels
         if let first = availableSwapModels.first, !availableSwapModels.contains(config.swapModel) {
             config.swapModel = first
-            configFlag.swapModel = first
         }
         presets = PresetManager.builtInPresets + presetManager.loadUserPresets()
-        loadInitialModelsAsync()
+        loadInitialModelsAsync(defaultModel: config.swapModel)
     }
 
-    // MARK: - Scenario Presets Management (Split by Photo / Video Workspace)
+    // MARK: - Workspace & Scenario Presets Management (Split by Photo / Video Workspace)
+
+    func switchWorkspace(to mode: WorkspaceMode) {
+        guard workspaceMode != mode else { return }
+        workspaceMode = mode
+        if let preset = selectedPreset {
+            applyPreset(preset)
+        }
+    }
 
     var activePresetScope: PresetScope {
         workspaceMode == .photo ? .photo : .video
@@ -318,7 +283,6 @@ final class CameraController: NSObject, ObservableObject {
                 guard let self else { return }
                 let ok = self.engine.setTargetReferenceImage(nsImg)
                 DispatchQueue.main.async {
-                    self.hasValidTargetReferenceFace = ok
                     self.statusText = ok
                         ? self.language.t("Target reference face locked.", "已锁定目标人物参考人脸。")
                         : self.language.t("No clear face found in target reference.", "目标参考照中未检测到清晰人脸。")
@@ -329,27 +293,15 @@ final class CameraController: NSObject, ObservableObject {
 
     func clearTargetReferenceFace() {
         targetReferenceImage = nil
-        hasValidTargetReferenceFace = false
         engine.clearTargetReferenceImage()
     }
 
     // MARK: - Config Mutation & Lazy Model Loading
 
-    func updateMirror(_ val: Bool) {
-        isMirrored = val
-        stateLock.lock()
-        mirrorFlag = val
-        stateLock.unlock()
-    }
-
     func updateConfig(_ mutate: (inout PipelineConfig) -> Void) {
         var next = config
         mutate(&next)
         config = next
-
-        stateLock.lock()
-        configFlag = next
-        stateLock.unlock()
 
         isLoadingModel = true
         modelLoadQueue.async { [weak self] in
@@ -370,11 +322,11 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
-    private func loadInitialModelsAsync() {
+    private func loadInitialModelsAsync(defaultModel: SwapModelType) {
         modelLoadQueue.async { [weak self] in
             guard let self else { return }
             do {
-                try self.engine.loadInitialModels(defaultModel: self.configFlag.swapModel)
+                try self.engine.loadInitialModels(defaultModel: defaultModel)
                 DispatchQueue.main.async {
                     self.modelsReady = true
                     self.statusText = self.modelReadyText
@@ -458,46 +410,6 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Webcam Mode
-
-    func switchWorkspace(to mode: WorkspaceMode) {
-        guard workspaceMode != mode else { return }
-        workspaceMode = mode
-        if let preset = selectedPreset {
-            applyPreset(preset)
-        }
-    }
-
-    func toggleCamera() {
-        if isRunning { stopCamera() } else { startCamera() }
-    }
-
-    func startCamera() {
-        guard modelsReady else {
-            statusText = "模型正在初始化，请稍候..."
-            return
-        }
-        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-            guard let self else { return }
-            if !granted {
-                DispatchQueue.main.async {
-                    self.statusText = "未获得摄像头权限，请在「系统设置 → 隐私与安全性 → 摄像头」中允许访问"
-                }
-                return
-            }
-            self.stateLock.lock()
-            self.cameraGeneration &+= 1
-            let gen = self.cameraGeneration
-            self.stateLock.unlock()
-            self.sessionQueue.async { self.configureAndStartSession(expectedGeneration: gen) }
-        }
-    }
-
-    private var cameraGeneration: Int = 0
-    private var webcamNSFWCounter: Int = 0
-    private var webcamNSFWBlocked: Bool = false
-    private let photoCIContext = CIContext(options: [.cacheIntermediates: false])
-
     private func loadOrientedCGImage(from url: URL) -> CGImage? {
         if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
            ci.extent.width > 0, ci.extent.height > 0 {
@@ -509,121 +421,6 @@ final class CameraController: NSObject, ObservableObject {
             }
         }
         return NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-    }
-
-    private func configureAndStartSession(expectedGeneration: Int) {
-        stateLock.lock()
-        let stillValid = (cameraGeneration == expectedGeneration)
-        stateLock.unlock()
-        guard stillValid else { return }
-
-        // Tear down any previous session first
-        if let old = session {
-            if old.isRunning { old.stopRunning() }
-            for out in old.outputs {
-                (out as? AVCaptureVideoDataOutput)?.setSampleBufferDelegate(nil, queue: nil)
-            }
-            old.beginConfiguration()
-            for input in old.inputs { old.removeInput(input) }
-            for output in old.outputs { old.removeOutput(output) }
-            old.commitConfiguration()
-            self.session = nil
-        }
-
-        let newSession = AVCaptureSession()
-        newSession.beginConfiguration()
-
-        let preset = resolutionPreset.avPreset
-        if newSession.canSetSessionPreset(preset) {
-            newSession.sessionPreset = preset
-        }
-
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              newSession.canAddInput(input)
-        else {
-            newSession.commitConfiguration()
-            DispatchQueue.main.async { self.statusText = "未检测到可用摄像头设备" }
-            return
-        }
-        newSession.addInput(input)
-
-        engine.resetDetectorSmoothing()
-
-        let output = AVCaptureVideoDataOutput()
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-        output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: videoQueue)
-        if newSession.canAddOutput(output) { newSession.addOutput(output) }
-        newSession.commitConfiguration()
-
-        // Negotiate highest supported frame rate (up to 60 FPS) AFTER commitConfiguration so preset doesn't override it
-        if let bestRange = device.activeFormat.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }),
-           bestRange.maxFrameRate >= 30.0 {
-            let targetFps = min(bestRange.maxFrameRate, 60.0)
-            if (try? device.lockForConfiguration()) != nil {
-                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
-                device.unlockForConfiguration()
-            }
-        }
-
-        stateLock.lock()
-        let stillCurrent = (cameraGeneration == expectedGeneration)
-        if stillCurrent {
-            isCapturingFlag = true
-        }
-        stateLock.unlock()
-
-        guard stillCurrent else {
-            output.setSampleBufferDelegate(nil, queue: nil)
-            return
-        }
-
-        self.session = newSession
-        frameCount = 0
-        lastFpsTime = CFAbsoluteTimeGetCurrent()
-        newSession.startRunning()
-
-        DispatchQueue.main.async {
-            self.stateLock.lock()
-            let activeNow = (self.cameraGeneration == expectedGeneration)
-            self.stateLock.unlock()
-            guard activeNow else { return }
-            self.isRunning = true
-            self.statusText = self.validSourceFaceCount > 0
-                ? "实时换脸运行中（原生 CoreML + Metal）"
-                : "摄像头预览中 · 上传参考人脸即可实时换脸"
-        }
-    }
-
-    func stopCamera() {
-        // Immediately invalidate any in-flight startCamera() & stop accepting new frames with zero lag
-        stateLock.lock()
-        cameraGeneration &+= 1
-        isCapturingFlag = false
-        stateLock.unlock()
-
-        isRunning = false
-        fps = 0
-        inferenceMs = 0
-        statusText = "摄像头已关闭"
-        metalSink.clear()
-
-        // Completely tear down and deallocate AVCaptureSession so macOS releases camera hardware immediately
-        sessionQueue.async { [weak self] in
-            guard let self, let activeSession = self.session else { return }
-            for out in activeSession.outputs {
-                (out as? AVCaptureVideoDataOutput)?.setSampleBufferDelegate(nil, queue: nil)
-            }
-            if activeSession.isRunning {
-                activeSession.stopRunning()
-            }
-            activeSession.beginConfiguration()
-            for input in activeSession.inputs { activeSession.removeInput(input) }
-            for output in activeSession.outputs { activeSession.removeOutput(output) }
-            activeSession.commitConfiguration()
-            self.session = nil
-        }
     }
 
     // MARK: - Photo Studio Mode
@@ -676,7 +473,6 @@ final class CameraController: NSObject, ObservableObject {
         photoQueue.async { [weak self] in
             guard let self else { return }
             do {
-                let start = CFAbsoluteTimeGetCurrent()
                 let baseForPost: CGImage
                 if replaceHead, let ref = referenceCG {
                     baseForPost = try self.engine.swapPhotoHead(in: orig, using: ref, language: snapLanguage,
@@ -697,13 +493,11 @@ final class CameraController: NSObject, ObservableObject {
                 additionalSettings.swapEnabled = false
                 try self.engine.ensurePipelineModelsLoaded(for: additionalSettings)
                 let result = self.engine.processImage(baseForPost, config: additionalSettings).image
-                let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
                 DispatchQueue.main.async {
                     self.isProcessingPhoto = false
                     guard self.photoOriginal === orig else { return }
                     self.photoProcessed = result
                     self.photoCompareOriginal = false
-                    self.photoProcessMs = elapsed
                     self.statusText = replaceHead
                         ? self.language.t("Head swap ready.", "换头完成。")
                         : (!snapConfig.swapEnabled && snapConfig.colorizerEnabled
@@ -971,106 +765,6 @@ final class CameraController: NSObject, ObservableObject {
     func revealExportedVideo() {
         if let url = videoOutputURL {
             NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
-    }
-}
-
-extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
-    func captureOutput(
-        _ output: AVCaptureOutput,
-        didOutput sampleBuffer: CMSampleBuffer,
-        from connection: AVCaptureConnection
-    ) {
-        processingLock.lock()
-        if isProcessingFrame {
-            processingLock.unlock()
-            return
-        }
-        isProcessingFrame = true
-        processingLock.unlock()
-
-        defer {
-            processingLock.lock()
-            isProcessingFrame = false
-            processingLock.unlock()
-        }
-
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        stateLock.lock()
-        let active = isCapturingFlag
-        let m = mirrorFlag
-        let fullCfg = configFlag
-        stateLock.unlock()
-        guard active else { return }
-
-        // Keep real-time webcam strictly fast: only run lightweight real-time swap pipeline
-        var camCfg = PipelineConfig()
-        camCfg.swapEnabled = fullCfg.swapEnabled
-        camCfg.swapModel = fullCfg.swapModel
-        camCfg.swapBlend = fullCfg.swapBlend
-        camCfg.colorTransferEnabled = fullCfg.colorTransferEnabled
-        camCfg.colorTransferStrength = fullCfg.colorTransferStrength
-        camCfg.maskTypes = fullCfg.maskTypes
-        camCfg.maskBlur = fullCfg.maskBlur
-        camCfg.maskScale = fullCfg.maskScale
-        camCfg.maskPaddingTop = fullCfg.maskPaddingTop
-        camCfg.maskPaddingRight = fullCfg.maskPaddingRight
-        camCfg.maskPaddingBottom = fullCfg.maskPaddingBottom
-        camCfg.maskPaddingLeft = fullCfg.maskPaddingLeft
-        camCfg.maskRegions = fullCfg.maskRegions
-        camCfg.faceDetectorScore = fullCfg.faceDetectorScore
-        camCfg.minFaceSizeRatio = fullCfg.minFaceSizeRatio
-        camCfg.temporalSmoothing = fullCfg.temporalSmoothing
-        camCfg.faceSelectorMode = .one
-        camCfg.faceSelectorOrder = .largeSmall
-        camCfg.faceSelectorIndex = 0
-
-        // Periodic local CoreML NSFW safety check (~once per second, ~2.9 ms overhead)
-        webcamNSFWCounter &+= 1
-        if webcamNSFWCounter % 30 == 1 {
-            let checkCI = CIImage(cvPixelBuffer: pixelBuffer)
-            let flagged = engine.isNSFW(checkCI)
-            if flagged != webcamNSFWBlocked {
-                webcamNSFWBlocked = flagged
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.statusText = flagged
-                        ? "⚠️ 检测到违规/NSFW画面，已自动暂停实时换脸"
-                        : "实时换脸运行中（原生 CoreML + Metal）"
-                }
-            }
-        }
-        if webcamNSFWBlocked {
-            camCfg.swapEnabled = false
-        }
-
-        let (ciImage, ms) = engine.processFrameToCIImage(pixelBuffer, mirror: m, config: camCfg)
-
-        // Guard against an in-flight frame painting AFTER stopCamera() was clicked!
-        stateLock.lock()
-        let stillActive = isCapturingFlag
-        stateLock.unlock()
-        guard stillActive else { return }
-
-        metalSink.submit(ciImage)
-
-        frameCount += 1
-        let now = CFAbsoluteTimeGetCurrent()
-        let elapsed = now - lastFpsTime
-        var updatedFps: Double?
-        if elapsed >= 0.5 {
-            updatedFps = Double(frameCount) / elapsed
-            frameCount = 0
-            lastFpsTime = now
-        }
-
-        // Only ping SwiftUI main thread twice per second for HUD stats (0 SwiftUI overhead per frame!)
-        if let updatedFps {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.inferenceMs = ms
-                self.fps = updatedFps
-            }
         }
     }
 }

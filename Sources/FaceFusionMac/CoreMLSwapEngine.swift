@@ -373,18 +373,6 @@ final class CoreMLSwapEngine {
         stateLock.unlock()
     }
 
-    var hasSourceFace: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return rawSourceEmbedding != nil
-    }
-
-    var hasTargetReferenceFace: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return targetReferenceEmbedding != nil
-    }
-
     /// Set the target reference face for FaceFusion's `.reference` face selector mode.
     func setTargetReferenceImage(_ nsImage: NSImage?) -> Bool {
         guard let nsImage,
@@ -461,20 +449,7 @@ final class CoreMLSwapEngine {
         inferenceLock.unlock()
     }
 
-    /// Ultra-fast Zero-Copy GPU + Accelerate real-time webcam pipeline.
-    func processFrameToCIImage(
-        _ pixelBuffer: CVPixelBuffer,
-        mirror: Bool,
-        config: PipelineConfig
-    ) -> (image: CIImage, inferenceMs: Double) {
-        var baseCI = CIImage(cvPixelBuffer: pixelBuffer)
-        if mirror {
-            baseCI = baseCI.oriented(.upMirrored)
-        }
-        return processCIImageFast(baseCI, config: config)
-    }
-
-    /// Ultra-fast Zero-Copy GPU + Accelerate pipeline for any `CIImage` (webcam OR rotated/unrotated video frames).
+    /// Ultra-fast Zero-Copy GPU + Accelerate pipeline for any `CIImage` (rotated/unrotated video frames).
     /// Zero full-res GPU->CPU readbacks, 320px Vision + EMA smoothing, vDSP SIMD tensor math.
     func processCIImageFast(
         _ baseCI: CIImage,
@@ -1378,8 +1353,6 @@ final class CoreMLSwapEngine {
         private var prevResultCG: CGImage?
         private var frameCounter = 0
 
-        var isPersistentWorker: Bool { headSession.isPersistentMode }
-
         fileprivate init(
             engine: CoreMLSwapEngine,
             reference: CGImage,
@@ -1900,7 +1873,7 @@ final class CoreMLSwapEngine {
             )
         }
 
-        private func compositeDrivenPatch(_ patch256: CGImage, cropRect: CGRect, onto target: CGImage) -> CGImage {
+        private func compositeDrivenPatch(_ patch: CGImage, cropRect: CGRect, onto target: CGImage) -> CGImage {
             engine.inferenceLock.lock()
             defer { engine.inferenceLock.unlock() }
 
@@ -1909,36 +1882,36 @@ final class CoreMLSwapEngine {
             let bounds = CGRect(x: 0, y: 0, width: imgW, height: imgH)
             let bgCI = CIImage(cgImage: target)
 
-            // Build head segmentation mask on the 256×256 driven patch (head+hair+face) intersected with soft border fade,
-            // so the live moving background outside the head is 100% preserved!
-            let mask256: CIImage
+            // Patch and mask must share the same pixel grid, independent of motion input size.
+            let side = patch.width
+            let mask: CIImage
             if let headMask = engine.runFaceParserMask(
-                on: patch256,
+                on: patch,
                 model: parser,
-                outputSize: 256,
-                blurRadius: 6.0,
+                outputSize: side,
+                blurRadius: 6.0 * Double(side) / 256.0,
                 selection: .head
             ) {
                 let borderFade = engine.makeFeatheredBoxMask(
-                    size: 256, blur: 0.16, topPct: 4, rightPct: 4, bottomPct: 4, leftPct: 4, maxAlpha: 1.0
+                    size: side, blur: 0.16, topPct: 4, rightPct: 4, bottomPct: 4, leftPct: 4, maxAlpha: 1.0
                 )
-                mask256 = headMask.applyingFilter("CIMultiplyCompositing", parameters: [
+                mask = headMask.applyingFilter("CIMultiplyCompositing", parameters: [
                     kCIInputBackgroundImageKey: borderFade
                 ])
             } else {
-                mask256 = engine.getOvalMask(size: 256, scale: 1.05, blur: 0.30, alpha: 1.0)
+                mask = engine.getOvalMask(size: side, scale: 1.05, blur: 0.30, alpha: 1.0)
             }
 
-            // Map 256×256 patch & mask from top-left cropRect into CoreImage bottom-left coordinates
-            let sx = cropRect.width / 256.0
-            let sy = cropRect.height / 256.0
+            // Map the native patch & mask from top-left cropRect into CoreImage bottom-left coordinates
+            let sx = cropRect.width / CGFloat(patch.width)
+            let sy = cropRect.height / CGFloat(patch.height)
             let ciOriginX = cropRect.minX
             let ciOriginY = imgH - cropRect.maxY
             let placement = CGAffineTransform(scaleX: sx, y: sy)
                 .concatenating(CGAffineTransform(translationX: ciOriginX, y: ciOriginY))
 
-            let placedPatch = CIImage(cgImage: patch256).transformed(by: placement)
-            let placedMask = mask256.transformed(by: placement)
+            let placedPatch = CIImage(cgImage: patch).transformed(by: placement)
+            let placedMask = mask.transformed(by: placement)
                 .composited(over: CIImage(color: .black).cropped(to: bounds))
                 .cropped(to: bounds)
 
@@ -3013,91 +2986,6 @@ final class CoreMLSwapEngine {
             }
         }
         return ctx.makeImage()
-    }
-
-    // MARK: - Reinhard Skin-Tone Color Transfer
-
-    private func matchColorStatistics(source: CGImage, target: CGImage, size: Int, strength: Float = 0.65) -> CGImage? {
-        let plane = size * size
-        var srcRGBA = [UInt8](repeating: 0, count: plane * 4)
-        var tgtRGBA = [UInt8](repeating: 0, count: plane * 4)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-
-        guard let sCtx = CGContext(data: &srcRGBA, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
-              let tCtx = CGContext(data: &tgtRGBA, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
-        else { return nil }
-
-        sCtx.draw(source, in: CGRect(x: 0, y: 0, width: size, height: size))
-        tCtx.draw(target, in: CGRect(x: 0, y: 0, width: size, height: size))
-
-        // Compute mean & std inside the central face oval (exclude corners/background)
-        let cx = Float(size) * 0.5
-        let cy = Float(size) * 0.52
-        let rx = Float(size) * 0.34
-        let ry = Float(size) * 0.38
-        var sMean: (Float, Float, Float) = (0, 0, 0)
-        var tMean: (Float, Float, Float) = (0, 0, 0)
-        var count: Float = 0
-
-        for y in 0..<size {
-            let dy = (Float(y) - cy) / ry
-            let dy2 = dy * dy
-            if dy2 > 1.0 { continue }
-            for x in 0..<size {
-                let dx = (Float(x) - cx) / rx
-                if dx * dx + dy2 > 1.0 { continue }
-                let idx = (y * size + x) * 4
-                sMean.0 += Float(srcRGBA[idx]);     sMean.1 += Float(srcRGBA[idx + 1]); sMean.2 += Float(srcRGBA[idx + 2])
-                tMean.0 += Float(tgtRGBA[idx]);     tMean.1 += Float(tgtRGBA[idx + 1]); tMean.2 += Float(tgtRGBA[idx + 2])
-                count += 1
-            }
-        }
-        guard count > 10 else { return source }
-        sMean.0 /= count; sMean.1 /= count; sMean.2 /= count
-        tMean.0 /= count; tMean.1 /= count; tMean.2 /= count
-
-        var sVar: (Float, Float, Float) = (0, 0, 0)
-        var tVar: (Float, Float, Float) = (0, 0, 0)
-        for y in 0..<size {
-            let dy = (Float(y) - cy) / ry
-            let dy2 = dy * dy
-            if dy2 > 1.0 { continue }
-            for x in 0..<size {
-                let dx = (Float(x) - cx) / rx
-                if dx * dx + dy2 > 1.0 { continue }
-                let idx = (y * size + x) * 4
-                let sr = Float(srcRGBA[idx]) - sMean.0;     let sg = Float(srcRGBA[idx + 1]) - sMean.1; let sb = Float(srcRGBA[idx + 2]) - sMean.2
-                let tr = Float(tgtRGBA[idx]) - tMean.0;     let tg = Float(tgtRGBA[idx + 1]) - tMean.1; let tb = Float(tgtRGBA[idx + 2]) - tMean.2
-                sVar.0 += sr * sr; sVar.1 += sg * sg; sVar.2 += sb * sb
-                tVar.0 += tr * tr; tVar.1 += tg * tg; tVar.2 += tb * tb
-            }
-        }
-
-        // Gentle 65% color transfer to preserve identity while matching lighting
-        let scaleR = 1.0 + strength * (min(max(sqrt(tVar.0 / max(sVar.0, 1.0)), 0.7), 1.35) - 1.0)
-        let scaleG = 1.0 + strength * (min(max(sqrt(tVar.1 / max(sVar.1, 1.0)), 0.7), 1.35) - 1.0)
-        let scaleB = 1.0 + strength * (min(max(sqrt(tVar.2 / max(sVar.2, 1.0)), 0.7), 1.35) - 1.0)
-        let shiftR = strength * (tMean.0 - sMean.0)
-        let shiftG = strength * (tMean.1 - sMean.1)
-        let shiftB = strength * (tMean.2 - sMean.2)
-
-        for i in 0..<plane {
-            let idx = i * 4
-            let nr = (Float(srcRGBA[idx]) - sMean.0) * scaleR + sMean.0 + shiftR
-            let ng = (Float(srcRGBA[idx + 1]) - sMean.1) * scaleG + sMean.1 + shiftG
-            let nb = (Float(srcRGBA[idx + 2]) - sMean.2) * scaleB + sMean.2 + shiftB
-            srcRGBA[idx]     = UInt8(min(max(nr, 0), 255))
-            srcRGBA[idx + 1] = UInt8(min(max(ng, 0), 255))
-            srcRGBA[idx + 2] = UInt8(min(max(nb, 0), 255))
-        }
-
-        guard let provider = CGDataProvider(data: Data(srcRGBA) as CFData) else { return source }
-        return CGImage(
-            width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32,
-            bytesPerRow: size * 4, space: colorSpace,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-        )
     }
 
     // MARK: - CoreImage GPU Compositing & Masks

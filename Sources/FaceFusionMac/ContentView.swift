@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @StateObject private var studio = CameraController()
+    @StateObject private var studio = StudioController()
 
     private var lang: AppLanguage { studio.language }
 
@@ -116,7 +116,7 @@ struct ContentView: View {
                     ProgressView().controlSize(.small)
                 }
                 Circle()
-                    .fill(studio.modelsReady ? (studio.isRunning ? .green : .indigo) : .orange)
+                    .fill(studio.modelsReady ? .indigo : .orange)
                     .frame(width: 8, height: 8)
                 Text(studio.modelsReady ? lang.t("Ready", "引擎就绪") : lang.t("Loading", "加载中"))
                     .font(.caption)

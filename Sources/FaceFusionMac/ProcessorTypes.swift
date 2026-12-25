@@ -486,19 +486,6 @@ enum BackgroundFillStyle: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-enum FrameColorizerModel: String, CaseIterable, Identifiable, Codable {
-    case none = "Off"
-    case deOldify = "DeOldify"
-    var id: String { rawValue }
-
-    var packageName: String? {
-        switch self {
-        case .none: return nil
-        case .deOldify: return "DeOldify"
-        }
-    }
-}
-
 enum FrameEnhancerModel: String, CaseIterable, Identifiable, Codable {
     case none = "Off"
     case realESRGANx2 = "RealESRGAN 2× (Super-Res)"

@@ -31,9 +31,9 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.local.facefusionmac</string>
     <key>CFBundleVersion</key>
-    <string>1.0.2</string>
+    <string>1.0.3</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.2</string>
+    <string>1.0.3</string>
     <key>CFBundleIconFile</key>
     <string>FaceFusionMac.icns</string>
     <key>CFBundleExecutable</key>
@@ -44,8 +44,6 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSCameraUsageDescription</key>
-    <string>FaceFusion Mac 需要访问摄像头以进行实时本地换脸预览（所有推理均在本地 Apple Silicon 上离线完成）。</string>
 </dict>
 </plist>
 EOF
