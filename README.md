@@ -6,7 +6,7 @@
 
 > **专为 Apple Silicon（M1–M5）打造的纯原生 macOS 换脸 / 换头与 AI 影像工作台**，基于 [FaceFusion](https://github.com/facefusion/facefusion) 使用 **SwiftUI + CoreML (ANE FP16) + Metal + Accelerate** 构建。100% 本地离线运行，内置 **NSFW 安全拦截**，支持一键切换 **中文 / English**。
 
-## 🖼️ 界面预览（v1.0.12）
+## 🖼️ 界面预览（v1.0.13）
 
 | 图片工坊（Photo Studio） | 视频工坊（Video Studio） |
 | :---: | :---: |
@@ -14,13 +14,13 @@
 
 ---
 
-## 📦 下载与安装（v1.0.12）
+## 📦 下载与安装（v1.0.13）
 
-[下载 v1.0.12 DMG](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.12) · [全部 Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
+[下载 v1.0.13 DMG](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.13) · [全部 Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
 
 > **系统要求**：macOS 14.0+ · Apple Silicon Mac。DMG 已内置 10 个原生 CoreML 模型（含 **DeOldify 老照片上色**），**图片/视频换脸与老照片上色均开箱即用，无需配置 Python**。
 
-1. 下载 `FaceFusionMac-v1.0.12-macos-arm64.dmg`，双击将 **FaceFusionMac.app** 拖入「应用程序（Applications）」。
+1. 下载 `FaceFusionMac-v1.0.13-macos-arm64.dmg`，双击将 **FaceFusionMac.app** 拖入「应用程序（Applications）」。
 2. 首次打开若提示「无法验证开发者 / 已损坏」，在终端执行放行：
    ```bash
    xattr -cr "/Applications/FaceFusionMac.app"

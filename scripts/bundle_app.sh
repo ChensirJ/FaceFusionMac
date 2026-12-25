@@ -31,9 +31,9 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.local.facefusionmac</string>
     <key>CFBundleVersion</key>
-    <string>1.0.3</string>
+    <string>1.0.13</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.3</string>
+    <string>1.0.13</string>
     <key>CFBundleIconFile</key>
     <string>FaceFusionMac.icns</string>
     <key>CFBundleExecutable</key>

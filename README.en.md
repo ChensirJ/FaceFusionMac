@@ -6,7 +6,7 @@
 
 > **Native Apple Silicon (M1–M5) macOS Face Swap, Head Swap & AI Media Studio** built on [FaceFusion](https://github.com/facefusion/facefusion) with **SwiftUI + CoreML (ANE FP16) + Metal + Accelerate**. 100% offline on-device inference, built-in **NSFW Guard**, and one-click **English / 中文** UI switching.
 
-## 🖼️ Screenshots (v1.0.12)
+## 🖼️ Screenshots (v1.0.13)
 
 | Photo Studio | Video Studio |
 | :---: | :---: |
@@ -14,13 +14,13 @@
 
 ---
 
-## 📦 Download & Install (v1.0.12)
+## 📦 Download & Install (v1.0.13)
 
-[Download v1.0.12 DMG](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.12) · [All Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
+[Download v1.0.13 DMG](https://github.com/ChensirJ/FaceFusionMac/releases/tag/v1.0.13) · [All Releases](https://github.com/ChensirJ/FaceFusionMac/releases)
 
 > **Requirements**: macOS 14.0+ on Apple Silicon. Bundles 10 native CoreML models (including **DeOldify Colorizer**) — **Photo/Video Face Swap and Old Photo Colorization work out of the box with no Python setup**.
 
-1. Download `FaceFusionMac-v1.0.12-macos-arm64.dmg` and drag **FaceFusionMac.app** into **Applications**.
+1. Download `FaceFusionMac-v1.0.13-macos-arm64.dmg` and drag **FaceFusionMac.app** into **Applications**.
 2. If macOS reports an unidentified developer / damaged app (ad-hoc signed open-source build), run:
    ```bash
    xattr -cr "/Applications/FaceFusionMac.app"
